@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         RO Survivors 控制中心 (RO Controller)
+// @name         RO Survivors 控制中心 (RO Controller) [AutoSell 改版]
 // @namespace    https://github.com/hijacker4163/ro-survivors-helper
-// @version      2.0.18
-// @description  RO Survivors 控制中心：整合穩定組隊系統 (隊長自動邀請/隊員原地待命自動同意)、相容台版 HANS / Jerry 伺服器、全方位反作弊與反偵測金鐘罩、戰績持久化統計、智慧走位目標獵殺與多國語言支援
+// @version      2.0.18-autosell.1
+// @description  RO Survivors 控制中心：整合穩定組隊系統 (隊長自動邀請/隊員原地待命自動同意)、相容台版 HANS / Jerry 伺服器、全方位反作弊與反偵測金鐘罩、戰績持久化統計、智慧走位目標獵殺與多國語言支援｜AutoSell 改版新增：自動賣 T8 以下裝備（礦石商人/裝備商人，品質/Tier 可選，預設 Dry-run）。
 // @author       Martian Rabbit
 // @homepage     https://github.com/hijacker4163/ro-survivors-helper
 // @supportURL   https://ko-fi.com/martianrabbit
@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '2.0.18';
+  const SCRIPT_VERSION = '2.0.18-autosell.1';
 
   let activeBattleGameInstance = null;
   let lastBattleWon = null;
@@ -2078,6 +2078,15 @@
       totem: false,           // 🗿 薩滿圖騰 (國際版 T3 進階詞綴)
       caster: false           // 🔮 薩滿施法者 (國際版 T3 進階詞綴)
     },
+    // [AutoSell 改版新增] 自動賣裝備設定
+    autoSellEnabled: false,   // 🛒 自動賣裝備總開關 (預設關閉)
+    autoSellNpc: '礦石商人',   // 🛒 賣裝備 NPC ('礦石商人' / '裝備商人')
+    autoSellMaxTierExclusive: 8, // 🛒 賣 Tier < 此值 (預設 8，即 T8 以下)
+    autoSellQualities: { '普通': true, '優良': true, '稀有': true, '史詩': true, '傳說': true }, // 🛒 品質多選
+    autoSellDryRun: true,     // 🛒 Dry-run 只標記統計不販賣 (預設開)
+    autoSellProtectRefined: false, // 🛒 保護已精煉/升星裝備 (預設關)
+    autoSellProtectCarded: true,   // 🛒 保護已插卡裝備 (預設開，啟發式判斷)
+    autoSellTrigger: 'manual',     // 🛒 觸發方式 ('manual' 手動 / 'auto' 每場結算回城自動)
     minimized: false,         // 控制台最小化
     stats: {
       runsStarted: 0,
@@ -2105,6 +2114,8 @@
 
         // 依使用者需求：每次重整網頁時，統計數據 (進圖、通關、失敗、中斷) 自動重置為 0，保持當前會話全新統計
         merged.stats = Object.assign({}, defaultConfig.stats);
+        // [AutoSell 改版新增] 補齊舊設定缺少的自動賣裝備欄位
+        merged.autoSellQualities = Object.assign({}, defaultConfig.autoSellQualities, merged.autoSellQualities || {});
 
         for (const k of ['nativeAutoSkill', 'nativeAutoChest', 'hansAutoPick', 'hansFastFlip', 'hansSaveCards', 'hansSaveChests', 'hansCompactDrop', 'hansHideGround']) {
           if (typeof merged[k] !== 'boolean') merged[k] = false;
@@ -12387,6 +12398,347 @@
   });
 
   // ==========================================
+  // [AutoSell 改版新增] 自動賣裝備模組
+  // 功能：回城後自動前往礦石商人（或裝備商人），逐件讀取 tooltip 的 Tier，
+  //       標記 Tier < 門檻（預設 8）且品質在勾選範圍內的裝備並販賣。
+  // 安全原則：讀不到 Tier、已裝備、上鎖/保護、價格 0 的一律不標記（寧可漏賣，不可誤賣）。
+  // 預設 Dry-run：只標記與統計、列出清單，結束清除選取，不按販賣。
+  // ==========================================
+  const AUTOSELL_QUALITIES = ['普通', '優良', '稀有', '史詩', '傳說'];
+  const AUTOSELL_CATEGORIES = ['武器', '頭部', '護甲', '盾牌', '披肩', '鞋子', '飾品']; // 跳過「卡片」
+  let autoSellRunning = false;
+  let autoSellAbort = false;
+  let autoSellPrevState = '';
+  let autoSellArmedForSettlement = false;
+
+  function autoSellSleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  function autoSellStatus(text) {
+    try { updateStatus('🛒 自動賣裝備：' + text); } catch (e) {}
+    const el = document.getElementById('ro-autosell-status');
+    if (el) el.textContent = text;
+    console.log('[AutoSell] ' + text);
+  }
+
+  function autoSellVisible(el) {
+    return !!(el && el.offsetWidth > 0 && el.offsetHeight > 0 && !el.classList.contains('hidden'));
+  }
+
+  function autoSellFindDialog() {
+    const candidates = document.querySelectorAll('#npc-dialog, .npc-window, .ro-window');
+    for (const el of candidates) {
+      if (autoSellVisible(el)) return el;
+    }
+    return null;
+  }
+
+  function autoSellFindByText(root, regex, tags) {
+    const els = root.querySelectorAll(tags || 'button, div, span, a, li');
+    let best = null;
+    for (const el of els) {
+      if (!autoSellVisible(el)) continue;
+      const text = (el.textContent || '').trim();
+      if (text.length > 40) continue;
+      if (regex.test(text)) {
+        if (!best || text.length < (best.textContent || '').trim().length) best = el;
+      }
+    }
+    return best;
+  }
+
+  function autoSellParseSelected(dialog) {
+    const text = dialog ? (dialog.textContent || '') : '';
+    const m = text.match(/已選\s*(\d+)\s*個\s*[·・]?\s*([\d,]+)?/);
+    if (!m) return null;
+    return { count: parseInt(m[1], 10), total: m[2] ? parseInt(m[2].replace(/,/g, ''), 10) : null };
+  }
+
+  function autoSellReadTooltipText() {
+    const tips = document.querySelectorAll('[class*="tooltip"], [id*="tooltip"], .tip, [class*="tip-"]');
+    for (const tip of tips) {
+      if (!autoSellVisible(tip)) continue;
+      const text = (tip.textContent || '').trim();
+      if (/Tier\s*\d+/i.test(text) || /正在裝備/.test(text)) return text;
+    }
+    return '';
+  }
+
+  async function autoSellHoverAndRead(cell) {
+    const rect = cell.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    for (const type of ['mouseover', 'mouseenter', 'mousemove']) {
+      cell.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
+    }
+    await autoSellSleep(280);
+    let text = autoSellReadTooltipText();
+    if (!text) {
+      // 備援：部分介面把說明放在 title 屬性
+      text = cell.getAttribute('title') || cell.getAttribute('data-tip') || '';
+    }
+    return text;
+  }
+
+  function autoSellParseItem(cell, tooltipText) {
+    const cellText = (cell.textContent || '').trim();
+    const info = {
+      name: '', tier: null, quality: '', price: null,
+      equipped: false, locked: false, refined: false, carded: false
+    };
+    const tierMatch = tooltipText.match(/Tier\s*(\d+)/i) || tooltipText.match(/[・·]?\s*[一二三四]章\s*T(\d+)/) || tooltipText.match(/\bT(\d{1,2})\b/);
+    if (tierMatch) info.tier = parseInt(tierMatch[1], 10);
+    for (const q of AUTOSELL_QUALITIES) {
+      if (tooltipText.includes(q)) { info.quality = q; break; }
+    }
+    const priceMatch = tooltipText.match(/([\d,]+)\s*(卡普拉點數|點數|Zeny|\bz\b)/i);
+    if (priceMatch) info.price = parseInt(priceMatch[1].replace(/,/g, ''), 10);
+    if (info.price === null) {
+      const nums = cellText.match(/[\d,]+/g);
+      if (nums && nums.length) info.price = parseInt(nums[nums.length - 1].replace(/,/g, ''), 10);
+    }
+    info.equipped = /正在裝備|已裝備/.test(tooltipText) || cellText.includes('⇄');
+    info.locked = /上鎖|保護中|設為保護/.test(tooltipText) || cellText.includes('🔒');
+    info.refined = /\+\d+|★[1-9]/.test(cellText) || /\+\d+\s/.test(tooltipText);
+    // 已插卡判斷為啟發式：tooltip 明示或格內出現實心卡槽 ◆（未實測，判斷不到時視為未插卡）
+    info.carded = /已插卡|插卡中/.test(tooltipText) || cellText.includes('◆');
+    info.name = tooltipText.split(/[\/／\n]/)[0].trim() || cellText.slice(0, 30);
+    return info;
+  }
+
+  function autoSellFindCells(dialog) {
+    // 物品格子啟發式：dialog 內尺寸約 30~100px、文字含價格數字、非分類/按鈕文字的葉節點
+    const cells = [];
+    const els = dialog.querySelectorAll('div, button, li');
+    for (const el of els) {
+      if (!autoSellVisible(el)) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 28 || rect.width > 110 || rect.height < 28 || rect.height > 110) continue;
+      const text = (el.textContent || '').trim();
+      if (!/\d/.test(text)) continue;
+      if (/^(全部|武器|頭部|護甲|盾牌|披肩|鞋子|飾品|卡片|販賣|購買|裝備|清除選取|一鍵販賣)/.test(text)) continue;
+      if (text.length > 30) continue;
+      // 避免父子重複：只取最內層符合者
+      let hasMatchingChild = false;
+      for (const child of el.children) {
+        const cr = child.getBoundingClientRect();
+        if (cr.width >= 28 && cr.width <= 110 && cr.height >= 28 && cr.height <= 110 && /\d/.test(child.textContent || '')) {
+          hasMatchingChild = true;
+          break;
+        }
+      }
+      if (!hasMatchingChild) cells.push(el);
+    }
+    return cells;
+  }
+
+  async function autoSellWalkToNpc(npcName) {
+    const deadline = Date.now() + 60000;
+    while (Date.now() < deadline && !autoSellAbort) {
+      const dialog = autoSellFindDialog();
+      if (dialog && /販賣|已選/.test(dialog.textContent || '')) return dialog;
+      // 互動提示出現時按空白鍵
+      const prompt = autoSellFindByText(document.body, new RegExp(npcName + '.*空白鍵|空白鍵.*' + npcName));
+      if (prompt) {
+        prompt.click();
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true }));
+        await autoSellSleep(1200);
+        const d2 = autoSellFindDialog();
+        if (d2) return d2;
+      }
+      const labels = Array.from(document.querySelectorAll('#lobby-labels .lobby-name.npc'));
+      const label = labels.find(el => (el.textContent || '').includes(npcName));
+      if (label) {
+        autoSellStatus('前往' + npcName + '...');
+        clickOnNpc(label); // 沿用 helper 原生 A* 點擊尋路
+      } else {
+        autoSellStatus('找不到 NPC 標籤「' + npcName + '」，等待中...');
+      }
+      await autoSellSleep(1800);
+    }
+    return autoSellFindDialog();
+  }
+
+  async function runAutoSell() {
+    if (autoSellRunning) { autoSellStatus('已在執行中'); return; }
+    if (!config.autoSellEnabled) { autoSellStatus('未啟用（請先勾選啟用）'); return; }
+    const state = detectGameState();
+    if (state === 'IN_COMBAT' || state === 'CARD_PICKER') {
+      autoSellStatus('戰鬥中不執行賣裝備');
+      return;
+    }
+    autoSellRunning = true;
+    autoSellAbort = false;
+    const wasEnabled = !!config.enabled;
+    if (wasEnabled) {
+      config.enabled = false; // 與自動刷關互斥：賣裝備期間暫停刷關，結束後恢復
+      autoSellStatus('暫停自動刷關，開始賣裝備流程');
+    }
+    const maxTier = parseInt(config.autoSellMaxTierExclusive, 10) || 8;
+    const qualities = config.autoSellQualities || {};
+    const marked = [];
+    let expectedTotal = 0;
+    try {
+      let dialog = autoSellFindDialog();
+      if (!dialog || !/販賣|已選/.test(dialog.textContent || '')) {
+        if (detectGameState() !== 'LOBBY' && detectGameState() !== 'NPC_DIALOG') {
+          autoSellStatus('不在大廳，取消（目前狀態 ' + detectGameState() + '）');
+          return;
+        }
+        dialog = await autoSellWalkToNpc(config.autoSellNpc || '礦石商人');
+      }
+      if (!dialog) { autoSellStatus('打不開商人介面，取消'); return; }
+      // 切到販賣分頁（若已在販賣介面則略過）
+      if (!autoSellParseSelected(dialog)) {
+        const sellTab = autoSellFindByText(dialog, /^販賣$/);
+        if (sellTab) { sellTab.click(); await autoSellSleep(800); }
+      }
+      dialog = autoSellFindDialog() || dialog;
+      // 先清除既有選取，避免誤賣先前手動標記
+      const clearBtn = autoSellFindByText(dialog, /^清除選取$/);
+      if (clearBtn) { clearBtn.click(); await autoSellSleep(400); }
+
+      for (const category of AUTOSELL_CATEGORIES) {
+        if (autoSellAbort) break;
+        dialog = autoSellFindDialog() || dialog;
+        const catBtn = autoSellFindByText(dialog, new RegExp('^' + category + '\\s*\\d*$'));
+        if (catBtn) { catBtn.click(); await autoSellSleep(600); }
+        dialog = autoSellFindDialog() || dialog;
+        const cells = autoSellFindCells(dialog);
+        autoSellStatus('分類「' + category + '」共 ' + cells.length + ' 格，逐件檢查 Tier...');
+        for (const cell of cells) {
+          if (autoSellAbort) break;
+          const tooltip = await autoSellHoverAndRead(cell);
+          const info = autoSellParseItem(cell, tooltip);
+          if (info.tier === null) continue;              // 讀不到 Tier 不賣
+          if (info.tier >= maxTier) continue;            // 只賣門檻以下
+          if (info.quality && qualities[info.quality] === false) continue;
+          if (!info.quality) continue;                   // 品質不明不賣
+          if (info.equipped || info.locked) continue;    // 已裝備/上鎖不賣
+          if (!info.price || info.price <= 0) continue;  // 價格 0 不賣
+          if (config.autoSellProtectRefined && info.refined) continue;
+          if (config.autoSellProtectCarded && info.carded) continue;
+          cell.click();
+          await autoSellSleep(220);
+          marked.push(info);
+          expectedTotal += info.price;
+        }
+      }
+
+      dialog = autoSellFindDialog() || dialog;
+      const selected = autoSellParseSelected(dialog);
+      const summary = '標記 ' + marked.length + ' 件，預估 ' + expectedTotal.toLocaleString() + ' 點' +
+        (selected ? '（介面顯示已選 ' + selected.count + ' 個 · ' + (selected.total || 0).toLocaleString() + '）' : '（介面未顯示已選資訊）');
+      console.log('[AutoSell] 清單：', marked.map(i => i.name + ' T' + i.tier + ' ' + i.quality + ' ' + i.price).join('；'));
+
+      if (config.autoSellDryRun) {
+        autoSellStatus('Dry-run 完成：' + summary + '，未販賣，已清除選取');
+        const clearBtn2 = autoSellFindByText(dialog, /^清除選取$/);
+        if (clearBtn2) clearBtn2.click();
+        return;
+      }
+      if (selected && selected.count !== marked.length) {
+        autoSellStatus('警告：介面已選數與程式標記數不一致（' + selected.count + ' vs ' + marked.length + '），中止販賣並清除選取');
+        const clearBtn3 = autoSellFindByText(dialog, /^清除選取$/);
+        if (clearBtn3) clearBtn3.click();
+        return;
+      }
+      if (marked.length === 0) { autoSellStatus('沒有符合條件的裝備'); return; }
+      const sellBtn = autoSellFindByText(dialog, /^販賣$/);
+      if (!sellBtn) { autoSellStatus('找不到販賣按鈕，中止'); return; }
+      sellBtn.click();
+      await autoSellSleep(900);
+      // 處理可能的確認對話框（未驗證，有才點）
+      const confirmBtn = autoSellFindByText(document.body, /^(確認|確定|販賣|出售|賣出)$/);
+      if (confirmBtn && confirmBtn !== sellBtn) {
+        confirmBtn.click();
+        await autoSellSleep(900);
+      }
+      autoSellStatus('販賣完成：' + summary);
+    } catch (e) {
+      console.warn('[AutoSell] 執行例外', e);
+      autoSellStatus('執行例外：' + (e && e.message ? e.message : e));
+    } finally {
+      autoSellRunning = false;
+      if (wasEnabled) {
+        config.enabled = true;
+        autoSellStatus('已恢復自動刷關');
+      }
+    }
+  }
+
+  function autoSellBuildPanelSection() {
+    const body = document.getElementById('ro-helper-body');
+    if (!body || document.getElementById('ro-autosell-section')) return;
+    const section = document.createElement('div');
+    section.id = 'ro-autosell-section';
+    section.style.cssText = 'margin-top:8px;padding-top:8px;border-top:1px dashed rgba(255,255,255,0.12);font-size:11px;color:#cbd5e1;display:flex;flex-direction:column;gap:6px;';
+    const q = config.autoSellQualities || {};
+    section.innerHTML =
+      '<div style="font-weight:700;color:#38bdf8;">🛒 自動賣裝備 (AutoSell 改版)</div>' +
+      '<label style="display:flex;justify-content:space-between;align-items:center;">啟用 <input type="checkbox" id="ro-autosell-enabled"></label>' +
+      '<label style="display:flex;justify-content:space-between;align-items:center;">NPC <select id="ro-autosell-npc" class="ro-h-select" style="width:130px;font-size:11px;">' +
+      '<option value="礦石商人">礦石商人</option><option value="裝備商人">裝備商人</option></select></label>' +
+      '<label style="display:flex;justify-content:space-between;align-items:center;">賣 Tier &lt; <input type="number" id="ro-autosell-tier" class="ro-h-input" min="2" max="12" step="1" style="width:55px;text-align:center;"></label>' +
+      '<div id="ro-autosell-qualities" style="display:flex;gap:6px;flex-wrap:wrap;">' +
+      AUTOSELL_QUALITIES.map(name => '<label><input type="checkbox" data-quality="' + name + '"> ' + name + '</label>').join('') +
+      '</div>' +
+      '<label style="display:flex;justify-content:space-between;align-items:center;">保護已精煉/升星 <input type="checkbox" id="ro-autosell-protect-refined"></label>' +
+      '<label style="display:flex;justify-content:space-between;align-items:center;">保護已插卡 <input type="checkbox" id="ro-autosell-protect-carded"></label>' +
+      '<label style="display:flex;justify-content:space-between;align-items:center;">Dry-run（只標記不賣） <input type="checkbox" id="ro-autosell-dryrun"></label>' +
+      '<label style="display:flex;justify-content:space-between;align-items:center;">觸發 <select id="ro-autosell-trigger" class="ro-h-select" style="width:150px;font-size:11px;">' +
+      '<option value="manual">手動按鈕</option><option value="auto">每場結算回城自動</option></select></label>' +
+      '<button type="button" id="ro-autosell-run" class="ro-h-btn-secondary" style="padding:6px;font-size:11.5px;font-weight:700;">🛒 立即執行賣裝備</button>' +
+      '<div id="ro-autosell-status" style="color:#94a3b8;line-height:1.4;">待命</div>';
+    body.appendChild(section);
+
+    const bind = (id, key, isCheckbox) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      if (isCheckbox) el.checked = !!config[key]; else el.value = config[key];
+      el.addEventListener('change', () => {
+        config[key] = isCheckbox ? el.checked : (el.type === 'number' ? parseInt(el.value, 10) : el.value);
+        saveConfig();
+      });
+    };
+    bind('ro-autosell-enabled', 'autoSellEnabled', true);
+    bind('ro-autosell-npc', 'autoSellNpc', false);
+    bind('ro-autosell-tier', 'autoSellMaxTierExclusive', false);
+    bind('ro-autosell-protect-refined', 'autoSellProtectRefined', true);
+    bind('ro-autosell-protect-carded', 'autoSellProtectCarded', true);
+    bind('ro-autosell-dryrun', 'autoSellDryRun', true);
+    bind('ro-autosell-trigger', 'autoSellTrigger', false);
+    section.querySelectorAll('#ro-autosell-qualities input[data-quality]').forEach(cb => {
+      cb.checked = q[cb.dataset.quality] !== false;
+      cb.addEventListener('change', () => {
+        if (!config.autoSellQualities) config.autoSellQualities = {};
+        config.autoSellQualities[cb.dataset.quality] = cb.checked;
+        saveConfig();
+      });
+    });
+    const runBtn = document.getElementById('ro-autosell-run');
+    if (runBtn) runBtn.addEventListener('click', () => { runAutoSell(); });
+  }
+
+  // 面板可能被重建，定期補掛 AutoSell 區塊；同時監看結算→回城自動觸發
+  setInterval(() => {
+    try {
+      autoSellBuildPanelSection();
+      const state = detectGameState();
+      if (state === 'GAME_OVER') autoSellArmedForSettlement = true;
+      if (state === 'IN_COMBAT') autoSellArmedForSettlement = false;
+      if (config.autoSellEnabled && config.autoSellTrigger === 'auto' &&
+          autoSellArmedForSettlement && autoSellPrevState === 'GAME_OVER' &&
+          (state === 'LOBBY' || state === 'NPC_DIALOG') && !autoSellRunning) {
+        autoSellArmedForSettlement = false;
+        setTimeout(() => { runAutoSell(); }, 3000);
+      }
+      autoSellPrevState = state;
+    } catch (e) {}
+  }, 1500);
+
+  // ==========================================
   // 10. 暴露主控台工具 (Console Tools)
   // ==========================================
   window.RO_CONTROLLER = window.RO_HELPER = {
@@ -12399,6 +12751,7 @@
     findFocus: findFocusButton,
     findBanish: findBanishButton,
     getState: detectGameState,
+    autoSell: runAutoSell, // [AutoSell 改版新增]
     openSkills: openSkillsModal,
     openItems: openItemsModal,
     items: RUN_ITEMS_DATABASE,
