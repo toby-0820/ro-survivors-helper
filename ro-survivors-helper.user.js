@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RO Survivors 控制中心 (RO Controller) [AutoSell 改版]
 // @namespace    https://github.com/hijacker4163/ro-survivors-helper
-// @version      2.0.18-autosell.2
+// @version      2.0.18-autosell.3
 // @description  RO Survivors 控制中心：整合穩定組隊系統 (隊長自動邀請/隊員原地待命自動同意)、相容台版 HANS / Jerry 伺服器、全方位反作弊與反偵測金鐘罩、戰績持久化統計、智慧走位目標獵殺與多國語言支援｜AutoSell 改版新增：自動賣 T8 以下裝備（礦石商人/裝備商人，品質/Tier 可選，預設 Dry-run）。
 // @author       Martian Rabbit
 // @homepage     https://github.com/hijacker4163/ro-survivors-helper
@@ -12,6 +12,8 @@
 // @match        https://*.ycwin168.com/*
 // @match        http://localhost:*/*
 // @match        http://127.0.0.1:*/*
+// @updateURL    https://raw.githubusercontent.com/toby-0820/ro-survivors-helper/feature/auto-sell-equipment/ro-survivors-helper.user.js
+// @downloadURL  https://raw.githubusercontent.com/toby-0820/ro-survivors-helper/feature/auto-sell-equipment/ro-survivors-helper.user.js
 // @grant        none
 // @run-at       document-start
 // ==/UserScript==
@@ -19,7 +21,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '2.0.18-autosell.2';
+  const SCRIPT_VERSION = '2.0.18-autosell.3';
 
   let activeBattleGameInstance = null;
   let lastBattleWon = null;
@@ -3131,6 +3133,15 @@
     }
     updateStatus(config.enabled ? (typeof t === 'function' ? t('status_running') : '控制中心運作中...') : (typeof t === 'function' ? t('status_standby') : '待命中 (未啟動)'));
     saveConfig();
+    // [AutoSell 改版新增] 啟動運作後優先賣裝備：武裝閘門，mainLoop 在大廳先跑賣裝備才放行刷關
+    if (config.enabled && config.autoSellEnabled) {
+      window.__autoSellStartGate = true;
+      window.__autoSellUserStopped = false;
+      try { autoSellStatus('啟動後優先賣裝備：等待進入大廳執行...'); } catch (e) {}
+    } else if (!config.enabled) {
+      window.__autoSellStartGate = false;
+      window.__autoSellUserStopped = true; // 賣裝備中按停止：結束後不要自動恢復刷關
+    }
   }
   const setHelperEnabled = setControllerEnabled;
 
@@ -8177,6 +8188,22 @@
       return;
     }
 
+    // [AutoSell 改版新增] 啟動後優先賣裝備閘門：大廳先賣完才放行刷關；戰鬥/結算中不打斷，回大廳再執行
+    if (window.__autoSellStartGate && config.autoSellEnabled) {
+      if (state === 'LOBBY' || state === 'NPC_DIALOG') {
+        window.__autoSellStartGate = false; // 每次啟動只優先執行一次
+        try { autoSellStatus('啟動後優先賣裝備中...'); } catch (e) {}
+        if (typeof runAutoSell === 'function') {
+          runAutoSell().then(() => { try { autoSellStatus('啟動後優先賣裝備完成，開始自動刷關'); } catch (e) {} });
+        }
+        return; // 本輪不跑刷關；賣裝備期間 runAutoSell 會暫停 config.enabled，結束才恢復
+      }
+      if (state !== 'IN_COMBAT' && state !== 'CARD_PICKER' && state !== 'PAUSED' && state !== 'GAME_OVER') {
+        return; // 登入/選角/載入中：等進大廳（自動登入已在上方處理）
+      }
+      // 戰鬥/選卡/暫停/結算：放行 mainLoop，不打斷；回大廳時上方分支觸發
+    }
+
     // 脫離大廳時清空大廳閒置計時，並進行副本局內生命週期追蹤 (確保進圖次數 100% 精準不重覆 +1，並精確偵測中途離開/ESC/斷線)
     if (state === 'IN_COMBAT' || state === 'CARD_PICKER' || state === 'PAUSED') {
       lobbyIdleStartAt = 0;
@@ -12726,7 +12753,7 @@
       autoSellStatus('執行例外：' + (e && e.message ? e.message : e));
     } finally {
       autoSellRunning = false;
-      if (wasEnabled) {
+      if (wasEnabled && !window.__autoSellUserStopped) {
         config.enabled = true;
         autoSellStatus('已恢復自動刷關');
       }
