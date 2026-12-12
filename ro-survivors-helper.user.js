@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RO Survivors 控制中心 (RO Controller) [AutoSell 改版]
 // @namespace    https://github.com/hijacker4163/ro-survivors-helper
-// @version      2.0.18-autosell.3
+// @version      2.0.18-autosell.4
 // @description  RO Survivors 控制中心：整合穩定組隊系統 (隊長自動邀請/隊員原地待命自動同意)、相容台版 HANS / Jerry 伺服器、全方位反作弊與反偵測金鐘罩、戰績持久化統計、智慧走位目標獵殺與多國語言支援｜AutoSell 改版新增：自動賣 T8 以下裝備（礦石商人/裝備商人，品質/Tier 可選，預設 Dry-run）。
 // @author       Martian Rabbit
 // @homepage     https://github.com/hijacker4163/ro-survivors-helper
@@ -21,7 +21,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '2.0.18-autosell.3';
+  const SCRIPT_VERSION = '2.0.18-autosell.4';
 
   let activeBattleGameInstance = null;
   let lastBattleWon = null;
@@ -3134,13 +3134,24 @@
     updateStatus(config.enabled ? (typeof t === 'function' ? t('status_running') : '控制中心運作中...') : (typeof t === 'function' ? t('status_standby') : '待命中 (未啟動)'));
     saveConfig();
     // [AutoSell 改版新增] 啟動運作後優先賣裝備：武裝閘門，mainLoop 在大廳先跑賣裝備才放行刷關
+    // 每次停止→啟動重置所有已執行旗標，避免上一輪殘留旗標造成假完成
     if (config.enabled && config.autoSellEnabled) {
       window.__autoSellStartGate = true;
+      window.__autoSellStartRunning = false;
+      window.__autoSellStartDone = false;
+      window.__autoSellStartFailed = false;
       window.__autoSellUserStopped = false;
+      window.__autoSellRunGen = (window.__autoSellRunGen || 0) + 1; // 新一輪世代，舊流程自動失效
+      try { autoSellAbort = false; } catch (e) {}
       try { autoSellStatus('啟動後優先賣裝備：等待進入大廳執行...'); } catch (e) {}
     } else if (!config.enabled) {
       window.__autoSellStartGate = false;
+      window.__autoSellStartRunning = false;
+      window.__autoSellStartDone = false;
+      window.__autoSellStartFailed = false;
       window.__autoSellUserStopped = true; // 賣裝備中按停止：結束後不要自動恢復刷關
+      window.__autoSellRunGen = (window.__autoSellRunGen || 0) + 1;
+      try { autoSellAbort = true; } catch (e) {} // 中止進行中的賣裝備流程
     }
   }
   const setHelperEnabled = setControllerEnabled;
@@ -8191,12 +8202,29 @@
     // [AutoSell 改版新增] 啟動後優先賣裝備閘門：大廳先賣完才放行刷關；戰鬥/結算中不打斷，回大廳再執行
     if (window.__autoSellStartGate && config.autoSellEnabled) {
       if (state === 'LOBBY' || state === 'NPC_DIALOG') {
-        window.__autoSellStartGate = false; // 每次啟動只優先執行一次
-        try { autoSellStatus('啟動後優先賣裝備中...'); } catch (e) {}
-        if (typeof runAutoSell === 'function') {
-          runAutoSell().then(() => { try { autoSellStatus('啟動後優先賣裝備完成，開始自動刷關'); } catch (e) {} });
+        if (!window.__autoSellStartRunning) {
+          window.__autoSellStartRunning = true;
+          const gateGen = window.__autoSellRunGen || 0;
+          try { autoSellStatus('啟動後優先賣裝備中...'); } catch (e) {}
+          const finishGate = (result) => {
+            if ((window.__autoSellRunGen || 0) !== gateGen) return; // 已停止/重新啟動，舊結果不解除新閘門
+            window.__autoSellStartGate = false; // 真正完成或明確失敗後才解除閘門
+            window.__autoSellStartRunning = false;
+            if (result && result.ok) {
+              window.__autoSellStartDone = true;
+              try { autoSellStatus('啟動後優先賣裝備完成（' + (result.summary || '') + '），開始自動刷關'); } catch (e) {}
+            } else {
+              window.__autoSellStartFailed = true;
+              try { autoSellStatus('啟動後優先賣裝備失敗：' + ((result && result.reason) || '未知原因') + '，開始自動刷關'); } catch (e) {}
+            }
+          };
+          if (typeof runAutoSell === 'function') {
+            runAutoSell().then(finishGate).catch(e => finishGate({ ok: false, reason: '執行例外：' + (e && e.message ? e.message : e) }));
+          } else {
+            finishGate({ ok: false, reason: 'runAutoSell 未載入' });
+          }
         }
-        return; // 本輪不跑刷關；賣裝備期間 runAutoSell 會暫停 config.enabled，結束才恢復
+        return; // 賣裝備未完成/未明確失敗前不跑刷關
       }
       if (state !== 'IN_COMBAT' && state !== 'CARD_PICKER' && state !== 'PAUSED' && state !== 'GAME_OVER') {
         return; // 登入/選角/載入中：等進大廳（自動登入已在上方處理）
@@ -12435,6 +12463,8 @@
   // v2 修正：只在「全部」分類一次遍歷（逐分類會重複計數/標記），卡片以 tooltip 類型跳過
   let autoSellRunning = false;
   let autoSellAbort = false;
+  let autoSellPromise = null; // 進行中的流程；同世代重複呼叫回傳同一 Promise，不假完成
+  let autoSellPromiseGen = -1;
   let autoSellPrevState = '';
   let autoSellArmedForSettlement = false;
 
@@ -12561,34 +12591,80 @@
     return cells;
   }
 
-  async function autoSellWalkToNpc(npcName) {
-    const deadline = Date.now() + 60000;
-    while (Date.now() < deadline && !autoSellAbort) {
-      const dialog = autoSellFindDialog();
-      if (dialog && /販賣|已選/.test(dialog.textContent || '')) return dialog;
-      // 互動提示出現時按空白鍵
-      const prompt = autoSellFindByText(document.body, new RegExp(npcName + '.*空白鍵|空白鍵.*' + npcName));
-      if (prompt) {
-        prompt.click();
-        window.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true }));
-        await autoSellSleep(1200);
-        const d2 = autoSellFindDialog();
-        if (d2) return d2;
-      }
-      const labels = Array.from(document.querySelectorAll('#lobby-labels .lobby-name.npc'));
-      const label = labels.find(el => (el.textContent || '').includes(npcName));
-      if (label) {
-        autoSellStatus('前往' + npcName + '...');
-        clickOnNpc(label); // 沿用 helper 原生 A* 點擊尋路
-      } else {
-        autoSellStatus('找不到 NPC 標籤「' + npcName + '」，等待中...');
-      }
-      await autoSellSleep(1800);
-    }
-    return autoSellFindDialog();
+  function autoSellFindPrompt(npcName) {
+    // 礦石商人提示是「和商人說話 空白鍵」、裝備商人是「和裝備商人交談 空白鍵」，
+    // 不能要求提示含完整 NPC 名（舊版 regex 因此永遠不按空白鍵）。
+    return autoSellFindByText(document.body, new RegExp('(' + npcName + '|商人|說話|交談).*空白鍵|空白鍵.*(商人|說話|交談)'));
   }
 
+  function autoSellPressSpace() {
+    for (const type of ['keydown', 'keyup']) {
+      const ev = new KeyboardEvent(type, { key: ' ', code: 'Space', keyCode: 32, which: 32, bubbles: true, cancelable: true });
+      document.body.dispatchEvent(ev);
+      document.dispatchEvent(new KeyboardEvent(type, { key: ' ', code: 'Space', keyCode: 32, which: 32, bubbles: true, cancelable: true }));
+      window.dispatchEvent(new KeyboardEvent(type, { key: ' ', code: 'Space', keyCode: 32, which: 32, bubbles: true, cancelable: true }));
+    }
+  }
 
+  function autoSellNpcLabel(npcName) {
+    const labels = Array.from(document.querySelectorAll('#lobby-labels .lobby-name.npc'));
+    return labels.find(el => (el.textContent || '').includes(npcName)) || null;
+  }
+
+  function autoSellLabelNearCenter(label) {
+    if (!label) return false;
+    const rect = label.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return false;
+    const dx = (rect.left + rect.width / 2) - window.innerWidth / 2;
+    const dy = (rect.top + rect.height / 2) - window.innerHeight / 2;
+    return Math.hypot(dx, dy) < 260; // 角色在畫面中央，NPC 標籤近中央即已在旁邊
+  }
+
+  function autoSellIsSellDialog(dialog) {
+    if (!dialog) return false;
+    const text = dialog.textContent || '';
+    return /已選\s*\d+\s*個/.test(text) || (/販賣/.test(text) && /購買/.test(text));
+  }
+
+  async function autoSellWalkToNpc(npcName, myGen) {
+    const aborted = () => autoSellAbort || (window.__autoSellRunGen || 0) !== myGen;
+    const startedAt = Date.now();
+    const deadline = startedAt + 60000;
+    let lastClickAt = 0;
+    let spaceTries = 0;
+    while (Date.now() < deadline && !aborted()) {
+      const dialog = autoSellFindDialog();
+      if (autoSellIsSellDialog(dialog)) return dialog;
+      const prompt = autoSellFindPrompt(npcName);
+      const label = autoSellNpcLabel(npcName);
+      if (prompt || autoSellLabelNearCenter(label)) {
+        // 已在 NPC 旁：直接按空白鍵互動，不再尋路等待
+        autoSellStatus('已在' + npcName + '旁，開啟介面中...（第 ' + (spaceTries + 1) + ' 次互動）');
+        autoSellPressSpace();
+        spaceTries++;
+        await autoSellSleep(1200);
+        const d2 = autoSellFindDialog();
+        if (autoSellIsSellDialog(d2) || d2) return d2;
+        if (spaceTries >= 3 && label && Date.now() - lastClickAt > 3600) {
+          clickOnNpc(label); // 空白鍵三次無效，改點 NPC 本體一次
+          lastClickAt = Date.now();
+          spaceTries = 0;
+        }
+        continue;
+      }
+      if (label) {
+        autoSellStatus('前往' + npcName + '...（已等待 ' + Math.round((Date.now() - startedAt) / 1000) + ' 秒）');
+        if (Date.now() - lastClickAt > 3600) { // 不要每輪重點，以免打斷尋路
+          clickOnNpc(label); // 沿用 helper 原生 A* 點擊尋路
+          lastClickAt = Date.now();
+        }
+      } else {
+        autoSellStatus('找不到 NPC 標籤「' + npcName + '」，等待中...（已等待 ' + Math.round((Date.now() - startedAt) / 1000) + ' 秒）');
+      }
+      await autoSellSleep(1200);
+    }
+    return null; // 逾時/中止：由呼叫端明確報錯，不視為完成
+  }
   function autoSellCellMarked(cell) {
     const text = (cell.textContent || '');
     if (text.includes('✓') || text.includes('✔')) return true;
@@ -12621,14 +12697,27 @@
       (rest ? '<details><summary style="cursor:pointer;color:#38bdf8;">展開其餘 ' + (marked.length - 20) + ' 件</summary><div>' + rest + '</div></details>' : '');
   }
 
-  async function runAutoSell() {
-    if (autoSellRunning) { autoSellStatus('已在執行中'); return; }
-    if (!config.autoSellEnabled) { autoSellStatus('未啟用（請先勾選啟用）'); return; }
+  function runAutoSell() {
+    const gen = window.__autoSellRunGen || 0;
+    if (autoSellPromise && autoSellPromiseGen === gen) return autoSellPromise; // 同世代已在執行：等同一流程結果
+    if (autoSellPromise) {
+      // 上一世代（停止前）流程還在收尾：等它結束後以新世代重新執行，不拿舊結果假完成
+      return autoSellPromise.catch(() => {}).then(() => runAutoSell());
+    }
+    autoSellPromiseGen = gen;
+    autoSellPromise = runAutoSellInternal().finally(() => { autoSellPromise = null; });
+    return autoSellPromise;
+  }
+
+  async function runAutoSellInternal() {
+    if (!config.autoSellEnabled) { autoSellStatus('失敗：未啟用（請先勾選啟用）'); return { ok: false, reason: '未啟用' }; }
     const state = detectGameState();
     if (state === 'IN_COMBAT' || state === 'CARD_PICKER') {
-      autoSellStatus('戰鬥中不執行賣裝備');
-      return;
+      autoSellStatus('失敗：戰鬥中不執行賣裝備');
+      return { ok: false, reason: '戰鬥中' };
     }
+    const myGen = window.__autoSellRunGen || 0;
+    const aborted = () => autoSellAbort || (window.__autoSellRunGen || 0) !== myGen;
     autoSellRunning = true;
     autoSellAbort = false;
     const wasEnabled = !!config.enabled;
@@ -12642,20 +12731,30 @@
     let expectedTotal = 0;
     try {
       let dialog = autoSellFindDialog();
-      if (!dialog || !/販賣|已選/.test(dialog.textContent || '')) {
+      if (!autoSellIsSellDialog(dialog)) {
         if (detectGameState() !== 'LOBBY' && detectGameState() !== 'NPC_DIALOG') {
-          autoSellStatus('不在大廳，取消（目前狀態 ' + detectGameState() + '）');
-          return;
+          autoSellStatus('失敗：不在大廳（目前狀態 ' + detectGameState() + '）');
+          return { ok: false, reason: '不在大廳（' + detectGameState() + '）' };
         }
-        dialog = await autoSellWalkToNpc(config.autoSellNpc || '礦石商人');
+        autoSellStatus('前往' + (config.autoSellNpc || '礦石商人') + '...');
+        dialog = await autoSellWalkToNpc(config.autoSellNpc || '礦石商人', myGen);
       }
-      if (!dialog) { autoSellStatus('打不開商人介面，取消'); return; }
-      // 切到販賣分頁（若已在販賣介面則略過）
+      if (aborted()) { autoSellStatus('失敗：使用者停止，已中止'); return { ok: false, reason: '使用者停止' }; }
+      if (!dialog) {
+        autoSellStatus('失敗：前往/開啟' + (config.autoSellNpc || '礦石商人') + '介面逾時（60 秒），已中止');
+        return { ok: false, reason: '開啟商人介面逾時' };
+      }
+      // 切到販賣分頁，確認販賣介面存在才標記
+      autoSellStatus('開啟介面中：切換販賣分頁...');
       if (!autoSellParseSelected(dialog)) {
         const sellTab = autoSellFindByText(dialog, /^販賣$/);
         if (sellTab) { sellTab.click(); await autoSellSleep(800); }
       }
       dialog = autoSellFindDialog() || dialog;
+      if (!autoSellParseSelected(dialog) && !autoSellFindByText(dialog, /^販賣$/)) {
+        autoSellStatus('失敗：介面已開啟但找不到販賣分頁，已中止');
+        return { ok: false, reason: '找不到販賣分頁' };
+      }
       // 先清除既有選取，避免誤賣先前手動標記
       const clearBtn = autoSellFindByText(dialog, /^清除選取$/);
       if (clearBtn) { clearBtn.click(); await autoSellSleep(400); }
@@ -12670,13 +12769,14 @@
       if (scroller) { scroller.scrollTop = 0; await autoSellSleep(400); }
       const seen = new WeakMap(); // element -> 上次處理的格子文字簽名（虛擬列表元素重用時簽名改變會重新處理）
       let pass = 0;
-      while (!autoSellAbort && pass < 60) {
+      autoSellStatus('標記中：已驗證標記 0 件...');
+      while (!aborted() && pass < 60) {
         pass++;
         dialog = autoSellFindDialog() || dialog;
         const cells = autoSellFindCells(dialog);
         let newInPass = 0;
         for (const cell of cells) {
-          if (autoSellAbort) break;
+          if (aborted()) break;
           const sig = (cell.textContent || '').trim();
           if (seen.get(cell) === sig) continue;
           seen.set(cell, sig);
@@ -12701,11 +12801,12 @@
           if (countUp || autoSellCellMarked(cell)) {
             marked.push(info);                            // 驗證標記成功才計入
             expectedTotal += info.price;
+            autoSellStatus('標記中：已驗證標記 ' + marked.length + ' 件，預估 ' + expectedTotal.toLocaleString() + ' 點...');
           } else {
             console.warn('[AutoSell] 標記未成功，不計入：', info.name);
           }
         }
-        autoSellStatus('全部列表遍歷第 ' + pass + ' 輪，已驗證標記 ' + marked.length + ' 件...');
+        autoSellStatus('標記中（全部列表第 ' + pass + ' 輪）：已驗證標記 ' + marked.length + ' 件...');
         if (!scroller) break;
         const prevTop = scroller.scrollTop;
         scroller.scrollTop = Math.min(scroller.scrollHeight, prevTop + Math.max(200, scroller.clientHeight * 0.8));
@@ -12714,6 +12815,7 @@
         if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4 && newInPass === 0) break;
       }
 
+      if (aborted()) { autoSellStatus('失敗：使用者停止，已中止標記'); return { ok: false, reason: '使用者停止' }; }
       dialog = autoSellFindDialog() || dialog;
       const selected = autoSellParseSelected(dialog);
       const mismatch = !selected || selected.count !== marked.length ||
@@ -12728,17 +12830,17 @@
         autoSellStatus('Dry-run 完成：' + summary + '，未販賣，已清除選取');
         const clearBtn2 = autoSellFindByText(dialog, /^清除選取$/);
         if (clearBtn2) clearBtn2.click();
-        return;
+        return { ok: true, summary: summary, marked: marked.length, total: expectedTotal };
       }
       if (mismatch) {
         autoSellStatus('警告：與介面已選不一致，中止販賣並清除選取：' + summary);
         const clearBtn3 = autoSellFindByText(dialog, /^清除選取$/);
         if (clearBtn3) clearBtn3.click();
-        return;
+        return { ok: false, reason: '與介面已選不一致：' + summary };
       }
-      if (marked.length === 0) { autoSellStatus('沒有符合條件的裝備'); return; }
+      if (marked.length === 0) { autoSellStatus('完成：沒有符合條件的裝備'); return { ok: true, summary: '標記 0 件', marked: 0, total: 0 }; }
       const sellBtn = autoSellFindByText(dialog, /^販賣$/);
-      if (!sellBtn) { autoSellStatus('找不到販賣按鈕，中止'); return; }
+      if (!sellBtn) { autoSellStatus('失敗：找不到販賣按鈕，已中止'); return { ok: false, reason: '找不到販賣按鈕' }; }
       sellBtn.click();
       await autoSellSleep(900);
       // 處理可能的確認對話框（未驗證，有才點）
@@ -12748,14 +12850,15 @@
         await autoSellSleep(900);
       }
       autoSellStatus('販賣完成：' + summary);
+      return { ok: true, summary: summary, marked: marked.length, total: expectedTotal };
     } catch (e) {
       console.warn('[AutoSell] 執行例外', e);
-      autoSellStatus('執行例外：' + (e && e.message ? e.message : e));
+      autoSellStatus('失敗：執行例外：' + (e && e.message ? e.message : e));
+      return { ok: false, reason: '執行例外：' + (e && e.message ? e.message : e) };
     } finally {
       autoSellRunning = false;
-      if (wasEnabled && !window.__autoSellUserStopped) {
-        config.enabled = true;
-        autoSellStatus('已恢復自動刷關');
+      if (wasEnabled && !window.__autoSellUserStopped && !aborted()) {
+        config.enabled = true; // 只恢復刷關，不覆寫完成/失敗狀態
       }
     }
   }
