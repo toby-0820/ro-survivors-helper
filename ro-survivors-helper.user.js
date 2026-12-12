@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RO Survivors 控制中心 (RO Controller) [AutoSell 改版]
 // @namespace    https://github.com/hijacker4163/ro-survivors-helper
-// @version      2.0.18-autosell.4
+// @version      2.0.18-autosell.5
 // @description  RO Survivors 控制中心：整合穩定組隊系統 (隊長自動邀請/隊員原地待命自動同意)、相容台版 HANS / Jerry 伺服器、全方位反作弊與反偵測金鐘罩、戰績持久化統計、智慧走位目標獵殺與多國語言支援｜AutoSell 改版新增：自動賣 T8 以下裝備（礦石商人/裝備商人，品質/Tier 可選，預設 Dry-run）。
 // @author       Martian Rabbit
 // @homepage     https://github.com/hijacker4163/ro-survivors-helper
@@ -21,7 +21,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '2.0.18-autosell.4';
+  const SCRIPT_VERSION = '2.0.18-autosell.5';
 
   let activeBattleGameInstance = null;
   let lastBattleWon = null;
@@ -12591,10 +12591,22 @@
     return cells;
   }
 
+  // v5：互動提示必須精確匹配所選 NPC。已知提示：
+  // 礦石商人「和商人說話 空白鍵」、裝備商人「和裝備商人交談 空白鍵」、
+  // 遠征隊長「和船長說話 空白鍵」。.4 用寬鬆 regex（商人|說話|交談）會把
+  // 船長提示誤判成已在商人旁按空白鍵，開錯遠征視窗。
+  const AUTOSELL_NPC_PROMPTS = { '礦石商人': '和商人說話', '裝備商人': '和裝備商人交談' };
+
   function autoSellFindPrompt(npcName) {
-    // 礦石商人提示是「和商人說話 空白鍵」、裝備商人是「和裝備商人交談 空白鍵」，
-    // 不能要求提示含完整 NPC 名（舊版 regex 因此永遠不按空白鍵）。
-    return autoSellFindByText(document.body, new RegExp('(' + npcName + '|商人|說話|交談).*空白鍵|空白鍵.*(商人|說話|交談)'));
+    const phrase = AUTOSELL_NPC_PROMPTS[npcName];
+    if (!phrase) return null;
+    return autoSellFindByText(document.body, new RegExp(phrase + '.*空白鍵'));
+  }
+
+  function autoSellFindAnyPrompt() {
+    // 任一 NPC 互動提示（用來判斷目前站在別的 NPC 旁，僅供狀態顯示/不互動）
+    const el = autoSellFindByText(document.body, /和.+?(說話|交談).*空白鍵/);
+    return el ? (el.textContent || '').trim() : '';
   }
 
   function autoSellPressSpace() {
@@ -12611,13 +12623,40 @@
     return labels.find(el => (el.textContent || '').includes(npcName)) || null;
   }
 
-  function autoSellLabelNearCenter(label) {
-    if (!label) return false;
+  function autoSellLabelDistance(label) {
+    if (!label) return Infinity;
     const rect = label.getBoundingClientRect();
-    if (rect.width === 0 || rect.height === 0) return false;
+    if (rect.width === 0 || rect.height === 0) return Infinity;
     const dx = (rect.left + rect.width / 2) - window.innerWidth / 2;
     const dy = (rect.top + rect.height / 2) - window.innerHeight / 2;
-    return Math.hypot(dx, dy) < 260; // 角色在畫面中央，NPC 標籤近中央即已在旁邊
+    return Math.hypot(dx, dy); // 角色在畫面中央，NPC 標籤距中央即約略距離
+  }
+
+  function autoSellLabelNearCenter(label) {
+    return autoSellLabelDistance(label) < 260;
+  }
+
+  function autoSellDialogTitle(dialog) {
+    const text = ((dialog && dialog.textContent) || '').replace(/\s+/g, ' ').trim();
+    return text.slice(0, 30) || '未知視窗';
+  }
+
+  async function autoSellCloseDialog(dialog) {
+    // 開錯視窗時關閉它：先找關閉按鈕，找不到派發 Escape
+    const closeBtn = autoSellFindByText(dialog, /^(關閉|離開|取消|✕|×|X)$/) ||
+      dialog.querySelector('[class*="close"], [id*="close"]');
+    if (closeBtn && autoSellVisible(closeBtn)) {
+      closeBtn.click();
+    } else {
+      for (const type of ['keydown', 'keyup']) {
+        const ev = new KeyboardEvent(type, { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true });
+        document.body.dispatchEvent(ev);
+        document.dispatchEvent(new KeyboardEvent(type, { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true }));
+        window.dispatchEvent(new KeyboardEvent(type, { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true }));
+      }
+    }
+    await autoSellSleep(900);
+    return !autoSellVisible(dialog);
   }
 
   function autoSellIsSellDialog(dialog) {
@@ -12626,34 +12665,61 @@
     return /已選\s*\d+\s*個/.test(text) || (/販賣/.test(text) && /購買/.test(text));
   }
 
+  // 回傳 { dialog } 成功；{ dialog: null, reason } 明確失敗（逾時/開錯視窗重試用完/中止）
   async function autoSellWalkToNpc(npcName, myGen) {
     const aborted = () => autoSellAbort || (window.__autoSellRunGen || 0) !== myGen;
     const startedAt = Date.now();
-    const deadline = startedAt + 60000;
+    let deadline = startedAt + 60000;
     let lastClickAt = 0;
     let spaceTries = 0;
+    let wrongWindowRetries = 0; // 開錯視窗重試次數（至少重試 2 次才失敗）
     while (Date.now() < deadline && !aborted()) {
       const dialog = autoSellFindDialog();
-      if (autoSellIsSellDialog(dialog)) return dialog;
-      const prompt = autoSellFindPrompt(npcName);
+      if (autoSellIsSellDialog(dialog)) return { dialog: dialog };
+      if (dialog) {
+        // 開錯視窗（無販賣分頁）：關閉、移動到目標 NPC 重試，不直接失敗
+        const title = autoSellDialogTitle(dialog);
+        if (wrongWindowRetries >= 2) {
+          return { dialog: null, reason: '開錯視窗「' + title + '」且重試 2 次仍找不到販賣分頁' };
+        }
+        wrongWindowRetries++;
+        autoSellStatus('開錯視窗「' + title + '」（無販賣分頁），關閉後移動到' + npcName + '重試（第 ' + wrongWindowRetries + '/2 次）...');
+        await autoSellCloseDialog(dialog);
+        spaceTries = 0;
+        lastClickAt = 0; // 強制立即尋路移動
+        deadline = Math.max(deadline, Date.now() + 30000); // 重試給足移動時間
+        const labelAfterClose = autoSellNpcLabel(npcName);
+        if (labelAfterClose) { clickOnNpc(labelAfterClose); lastClickAt = Date.now(); }
+        await autoSellSleep(1200);
+        continue;
+      }
+      const prompt = autoSellFindPrompt(npcName); // 精確匹配所選 NPC 提示
       const label = autoSellNpcLabel(npcName);
-      if (prompt || autoSellLabelNearCenter(label)) {
-        // 已在 NPC 旁：直接按空白鍵互動，不再尋路等待
-        autoSellStatus('已在' + npcName + '旁，開啟介面中...（第 ' + (spaceTries + 1) + ' 次互動）');
+      const labelDist = autoSellLabelDistance(label);
+      const labelNear = labelDist < 260;
+      if (prompt && labelNear) {
+        // 精確提示 + 目標標籤在附近，兩者都核對通過才按空白鍵互動
+        autoSellStatus('已在' + npcName + '旁（標籤距離 ' + Math.round(labelDist) + 'px），開啟介面中...（第 ' + (spaceTries + 1) + ' 次互動）');
         autoSellPressSpace();
         spaceTries++;
         await autoSellSleep(1200);
         const d2 = autoSellFindDialog();
-        if (autoSellIsSellDialog(d2) || d2) return d2;
+        if (autoSellIsSellDialog(d2)) return { dialog: d2 };
+        if (d2) continue; // 開錯視窗：下一輪走關閉+重試
         if (spaceTries >= 3 && label && Date.now() - lastClickAt > 3600) {
-          clickOnNpc(label); // 空白鍵三次無效，改點 NPC 本體一次
+          clickOnNpc(label); // 空白鍵三次無效，改點目標 NPC 本體一次
           lastClickAt = Date.now();
           spaceTries = 0;
         }
         continue;
       }
+      // 不在目標 NPC 旁（提示是別的 NPC、或目標標籤不在附近）：不按空白鍵，尋路移動
       if (label) {
-        autoSellStatus('前往' + npcName + '...（已等待 ' + Math.round((Date.now() - startedAt) / 1000) + ' 秒）');
+        const anyPrompt = autoSellFindAnyPrompt();
+        const where = anyPrompt && !prompt
+          ? '目前在其他 NPC 旁（提示「' + anyPrompt + '」），非' + npcName + '，'
+          : (prompt && !labelNear ? '提示符合但' + npcName + '標籤不在附近（距離 ' + Math.round(labelDist) + 'px），' : '');
+        autoSellStatus(where + '前往' + npcName + '...（已等待 ' + Math.round((Date.now() - startedAt) / 1000) + ' 秒）');
         if (Date.now() - lastClickAt > 3600) { // 不要每輪重點，以免打斷尋路
           clickOnNpc(label); // 沿用 helper 原生 A* 點擊尋路
           lastClickAt = Date.now();
@@ -12663,7 +12729,8 @@
       }
       await autoSellSleep(1200);
     }
-    return null; // 逾時/中止：由呼叫端明確報錯，不視為完成
+    if (aborted()) return { dialog: null, reason: '使用者停止' };
+    return { dialog: null, reason: '前往/開啟' + npcName + '介面逾時' + (wrongWindowRetries ? '（含開錯視窗重試 ' + wrongWindowRetries + ' 次）' : '') };
   }
   function autoSellCellMarked(cell) {
     const text = (cell.textContent || '');
@@ -12737,13 +12804,15 @@
           return { ok: false, reason: '不在大廳（' + detectGameState() + '）' };
         }
         autoSellStatus('前往' + (config.autoSellNpc || '礦石商人') + '...');
-        dialog = await autoSellWalkToNpc(config.autoSellNpc || '礦石商人', myGen);
+        const walkResult = await autoSellWalkToNpc(config.autoSellNpc || '礦石商人', myGen);
+        dialog = walkResult.dialog;
+        if (!dialog) {
+          const reason = walkResult.reason || '開啟商人介面失敗';
+          autoSellStatus('失敗：' + reason + '，已中止');
+          return { ok: false, reason: reason };
+        }
       }
       if (aborted()) { autoSellStatus('失敗：使用者停止，已中止'); return { ok: false, reason: '使用者停止' }; }
-      if (!dialog) {
-        autoSellStatus('失敗：前往/開啟' + (config.autoSellNpc || '礦石商人') + '介面逾時（60 秒），已中止');
-        return { ok: false, reason: '開啟商人介面逾時' };
-      }
       // 切到販賣分頁，確認販賣介面存在才標記
       autoSellStatus('開啟介面中：切換販賣分頁...');
       if (!autoSellParseSelected(dialog)) {
