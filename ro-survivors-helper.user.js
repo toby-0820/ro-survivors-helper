@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RO Survivors 控制中心 (RO Controller) [AutoSell 改版]
 // @namespace    https://github.com/hijacker4163/ro-survivors-helper
-// @version      2.0.18-autosell.6
+// @version      2.0.18-autosell.7
 // @description  RO Survivors 控制中心：整合穩定組隊系統 (隊長自動邀請/隊員原地待命自動同意)、相容台版 HANS / Jerry 伺服器、全方位反作弊與反偵測金鐘罩、戰績持久化統計、智慧走位目標獵殺與多國語言支援｜AutoSell 改版新增：自動賣 T8 以下裝備（礦石商人/裝備商人，品質/Tier 可選，預設 Dry-run）。
 // @author       Martian Rabbit
 // @homepage     https://github.com/hijacker4163/ro-survivors-helper
@@ -21,7 +21,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '2.0.18-autosell.6';
+  const SCRIPT_VERSION = '2.0.18-autosell.7';
 
   let activeBattleGameInstance = null;
   let lastBattleWon = null;
@@ -12554,7 +12554,7 @@
     const cellText = (cell.textContent || '').trim();
     const info = {
       name: '', tier: null, quality: '', price: null,
-      equipped: false, locked: false, refined: false, carded: false, isCard: false
+      equipped: false, locked: false, refined: false, carded: false, isCard: false, slot: ''
     };
     const tierMatch = tooltipText.match(/Tier\s*(\d+)/i) || tooltipText.match(/[・·]?\s*[一二三四]章\s*T(\d+)/) || tooltipText.match(/\bT(\d{1,2})\b/);
     if (tierMatch) info.tier = parseInt(tierMatch[1], 10);
@@ -12578,8 +12578,13 @@
                       (starMatch && parseInt(starMatch[1], 10) > 0));
     // 已插卡只認 tooltip 明示文字，不用 ◆ 等模糊符號（空卡槽也可能顯示 ◆ 類符號誤殺）
     info.carded = /已插卡|插卡中|已鑲嵌|鑲嵌了|卡槽.*已/.test(tooltipText);
-    info.isCard = /卡片/.test(tooltipText) && !/(武器|頭部|護甲|盾牌|披肩|鞋子|飾品)/.test(tooltipText);
     info.name = tooltipText.split(/[\/／\n]/)[0].trim() || cellText.slice(0, 30);
+    // v7 卡片硬性排除（雙重保險之二）：.6 的 isCard 要求 tooltip 含「卡片」且不含部位字眼，
+    // 但卡片 tooltip 內文常提及可插部位（武器/飾品等），條件被部位字眼抵銷而誤選卡片。
+    // 改為：名稱含「卡片」或 tooltip 類型標示卡片即排除；部位另行解析，部位不明也排除。
+    const slotMatch = tooltipText.match(/(雙手武器|單手武器|武器|頭部|護甲|盾牌|披肩|鞋子|飾品)/);
+    info.slot = slotMatch ? slotMatch[1] : '';
+    info.isCard = /卡片/.test(info.name) || /[·・]\s*卡片|卡片\s*[·・]|類型[:：]?\s*卡片/.test(tooltipText);
     return info;
   }
 
@@ -12772,7 +12777,7 @@
   function autoSellDiagText(diag) {
     if (!diag) return '';
     const parts = ['檢查 ' + diag.checked, '卡片 ' + diag.card, 'Tier不明 ' + diag.tierUnknown,
-      'Tier>=門檻 ' + diag.tierTooHigh, '品質不明 ' + diag.qualityUnknown, '品質未勾 ' + diag.qualityFiltered,
+      'Tier>=門檻 ' + diag.tierTooHigh, '部位不明 ' + (diag.slotUnknown || 0), '品質不明 ' + diag.qualityUnknown, '品質未勾 ' + diag.qualityFiltered,
       '已裝備 ' + diag.equipped, '上鎖 ' + diag.locked, '價格0 ' + diag.priceZero,
       '保護精煉 ' + diag.protectRefined, '保護插卡 ' + diag.protectCarded,
       '已標記 ' + diag.alreadyMarked, '標記未驗證 ' + diag.markUnverified];
@@ -12826,7 +12831,7 @@
     const marked = [];
     let expectedTotal = 0;
     // v6 診斷統計：檢查總數與跳過原因分布，Dry-run 完成顯示在清單區
-    const diag = { checked: 0, card: 0, tierUnknown: 0, tierTooHigh: 0, qualityUnknown: 0,
+    const diag = { checked: 0, card: 0, slotUnknown: 0, tierUnknown: 0, tierTooHigh: 0, qualityUnknown: 0,
       qualityFiltered: 0, equipped: 0, locked: 0, priceZero: 0,
       protectRefined: 0, protectCarded: 0, alreadyMarked: 0, markUnverified: 0 };
     try {
@@ -12861,69 +12866,81 @@
       const clearBtn = autoSellFindByText(dialog, /^清除選取$/);
       if (clearBtn) { clearBtn.click(); await autoSellSleep(400); }
 
-      // v2：只切「全部」分類一次遍歷，避免跨分類重複計數/重複標記
-      const allBtn = autoSellFindByText(dialog, /^全部\s*\d*$/);
-      if (allBtn) { allBtn.click(); await autoSellSleep(700); }
-      dialog = autoSellFindDialog() || dialog;
-      const clearBtnAll = autoSellFindByText(dialog, /^清除選取$/);
-      if (clearBtnAll) { clearBtnAll.click(); await autoSellSleep(400); }
-      const scroller = autoSellFindScroller(dialog);
-      if (scroller) { scroller.scrollTop = 0; await autoSellSleep(400); }
+      // v7 雙重保險之一：只遍歷裝備分類分頁，絕不進「全部」與「卡片」分類。
+      // .6 在「全部」遍歷靠 tooltip 判卡片，卡片 tooltip 提及部位字眼使判定失效而誤選卡片。
+      // 裝備分類間物品不重疊；元素身分（WeakMap+格子簽名）去重防虛擬列表重複處理，
+      // 不用名稱簽名去重，避免誤殺同名同價的多件裝備。
+      const AUTOSELL_EQUIP_CATEGORIES = ['武器', '頭部', '護甲', '盾牌', '披肩', '鞋子', '飾品'];
       const seen = new WeakMap(); // element -> 上次處理的格子文字簽名（虛擬列表元素重用時簽名改變會重新處理）
-      let pass = 0;
       autoSellStatus('標記中：已驗證標記 0 件...');
-      while (!aborted() && pass < 60) {
-        pass++;
+      for (const category of AUTOSELL_EQUIP_CATEGORIES) {
+        if (aborted()) break;
         dialog = autoSellFindDialog() || dialog;
-        const cells = autoSellFindCells(dialog);
-        let newInPass = 0;
-        for (const cell of cells) {
-          if (aborted()) break;
-          const sig = (cell.textContent || '').trim();
-          if (seen.get(cell) === sig) continue;
-          seen.set(cell, sig);
-          newInPass++;
-          const tooltip = await autoSellHoverAndRead(cell);
-          const info = autoSellParseItem(cell, tooltip);
-          diag.checked++;
-          if (info.isCard) { diag.card++; continue; }                     // 卡片不賣
-          if (info.tier === null) { diag.tierUnknown++; continue; }       // 讀不到 Tier 不賣
-          if (info.tier >= maxTier) { diag.tierTooHigh++; continue; }     // 只賣門檻以下
-          if (!info.quality) { diag.qualityUnknown++; continue; }         // 品質不明不賣
-          if (qualities[info.quality] === false) { diag.qualityFiltered++; continue; }
-          if (info.equipped) { diag.equipped++; continue; }               // 已裝備不賣
-          if (info.locked) { diag.locked++; continue; }                   // 上鎖不賣
-          if (!info.price || info.price <= 0) { diag.priceZero++; continue; } // 價格 0 不賣
-          if (config.autoSellProtectRefined && info.refined) { diag.protectRefined++; continue; }
-          if (config.autoSellProtectCarded && info.carded) { diag.protectCarded++; continue; }
-          if (autoSellCellMarked(cell)) { diag.alreadyMarked++; continue; } // 已標記不重複點（避免取消）
-          const before = autoSellParseSelected(autoSellFindDialog() || dialog);
-          cell.click();
-          await autoSellSleep(260);
-          let after = autoSellParseSelected(autoSellFindDialog() || dialog);
-          let countUp = !!(before && after && after.count === before.count + 1);
-          if (!countUp && !autoSellCellMarked(cell)) {
-            // 介面反應可能較慢：再等一輪複查，✓ 或已選 +1 任一成立即計入
-            await autoSellSleep(450);
-            after = autoSellParseSelected(autoSellFindDialog() || dialog);
-            countUp = !!(before && after && after.count === before.count + 1);
-          }
-          if (countUp || autoSellCellMarked(cell)) {
-            marked.push(info);                            // 驗證標記成功才計入
-            expectedTotal += info.price;
-            autoSellStatus('標記中：已驗證標記 ' + marked.length + ' 件，預估 ' + expectedTotal.toLocaleString() + ' 點...');
-          } else {
-            diag.markUnverified++;
-            console.warn('[AutoSell] 標記未成功，不計入：', info.name);
-          }
+        const catBtn = autoSellFindByText(dialog, new RegExp('^' + category + '\\s*\\d*$'));
+        if (!catBtn) {
+          console.warn('[AutoSell] 找不到裝備分類分頁「' + category + '」，跳過（不退回全部/卡片分類）');
+          continue;
         }
-        autoSellStatus('標記中（全部列表第 ' + pass + ' 輪）：已驗證標記 ' + marked.length + ' 件...');
-        if (!scroller) break;
-        const prevTop = scroller.scrollTop;
-        scroller.scrollTop = Math.min(scroller.scrollHeight, prevTop + Math.max(200, scroller.clientHeight * 0.8));
-        await autoSellSleep(500);
-        if (scroller.scrollTop === prevTop && newInPass === 0) break; // 已到底且無新格子
-        if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4 && newInPass === 0) break;
+        catBtn.click();
+        await autoSellSleep(700);
+        dialog = autoSellFindDialog() || dialog;
+        const scroller = autoSellFindScroller(dialog);
+        if (scroller) { scroller.scrollTop = 0; await autoSellSleep(400); }
+        let pass = 0;
+        while (!aborted() && pass < 60) {
+          pass++;
+          dialog = autoSellFindDialog() || dialog;
+          const cells = autoSellFindCells(dialog);
+          let newInPass = 0;
+          for (const cell of cells) {
+            if (aborted()) break;
+            const sig = (cell.textContent || '').trim();
+            if (seen.get(cell) === sig) continue;
+            seen.set(cell, sig);
+            newInPass++;
+            const tooltip = await autoSellHoverAndRead(cell);
+            const info = autoSellParseItem(cell, tooltip);
+            diag.checked++;
+            if (info.isCard) { diag.card++; continue; }                     // 卡片絕對不賣（硬性排除）
+            if (!info.slot) { diag.slotUnknown++; continue; }               // 部位不明不賣（卡片/材料防線）
+            if (info.tier === null) { diag.tierUnknown++; continue; }       // 讀不到 Tier 不賣
+            if (info.tier >= maxTier) { diag.tierTooHigh++; continue; }     // 只賣門檻以下
+            if (!info.quality) { diag.qualityUnknown++; continue; }         // 品質不明不賣
+            if (qualities[info.quality] === false) { diag.qualityFiltered++; continue; }
+            if (info.equipped) { diag.equipped++; continue; }               // 已裝備不賣
+            if (info.locked) { diag.locked++; continue; }                   // 上鎖不賣
+            if (!info.price || info.price <= 0) { diag.priceZero++; continue; } // 價格 0 不賣
+            if (config.autoSellProtectRefined && info.refined) { diag.protectRefined++; continue; }
+            if (config.autoSellProtectCarded && info.carded) { diag.protectCarded++; continue; }
+            if (autoSellCellMarked(cell)) { diag.alreadyMarked++; continue; } // 已標記不重複點（避免取消）
+            const before = autoSellParseSelected(autoSellFindDialog() || dialog);
+            cell.click();
+            await autoSellSleep(260);
+            let after = autoSellParseSelected(autoSellFindDialog() || dialog);
+            let countUp = !!(before && after && after.count === before.count + 1);
+            if (!countUp && !autoSellCellMarked(cell)) {
+              // 介面反應可能較慢：再等一輪複查，✓ 或已選 +1 任一成立即計入
+              await autoSellSleep(450);
+              after = autoSellParseSelected(autoSellFindDialog() || dialog);
+              countUp = !!(before && after && after.count === before.count + 1);
+            }
+            if (countUp || autoSellCellMarked(cell)) {
+              marked.push(info);                            // 驗證標記成功才計入
+              expectedTotal += info.price;
+              autoSellStatus('標記中：已驗證標記 ' + marked.length + ' 件，預估 ' + expectedTotal.toLocaleString() + ' 點...');
+            } else {
+              diag.markUnverified++;
+              console.warn('[AutoSell] 標記未成功，不計入：', info.name);
+            }
+          }
+          autoSellStatus('標記中（' + category + '分類第 ' + pass + ' 輪）：已驗證標記 ' + marked.length + ' 件...');
+          if (!scroller) break;
+          const prevTop = scroller.scrollTop;
+          scroller.scrollTop = Math.min(scroller.scrollHeight, prevTop + Math.max(200, scroller.clientHeight * 0.8));
+          await autoSellSleep(500);
+          if (scroller.scrollTop === prevTop && newInPass === 0) break; // 已到底且無新格子
+          if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4 && newInPass === 0) break;
+        }
       }
 
       if (aborted()) { autoSellStatus('失敗：使用者停止，已中止標記'); return { ok: false, reason: '使用者停止' }; }
