@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RO Survivors 控制中心 (RO Controller) [AutoSell 改版]
 // @namespace    https://github.com/hijacker4163/ro-survivors-helper
-// @version      2.0.18-autosell.9
+// @version      2.0.18-autosell.10
 // @description  RO Survivors 控制中心：整合穩定組隊系統 (隊長自動邀請/隊員原地待命自動同意)、相容台版 HANS / Jerry 伺服器、全方位反作弊與反偵測金鐘罩、戰績持久化統計、智慧走位目標獵殺與多國語言支援｜AutoSell 改版新增：自動賣 T8 以下裝備（礦石商人/裝備商人，品質/Tier 可選，預設 Dry-run）。
 // @author       Martian Rabbit
 // @homepage     https://github.com/hijacker4163/ro-survivors-helper
@@ -21,7 +21,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '2.0.18-autosell.9';
+  const SCRIPT_VERSION = '2.0.18-autosell.10';
 
   let activeBattleGameInstance = null;
   let lastBattleWon = null;
@@ -12609,8 +12609,16 @@
       name: '', tier: null, quality: '', price: null,
       equipped: false, locked: false, refined: false, carded: false, isCard: false, slot: ''
     };
-    const tierMatch = tooltipText.match(/Tier\s*(\d+)/i) || tooltipText.match(/[・·]?\s*[一二三四]章\s*T(\d+)/) || tooltipText.match(/\bT(\d{1,2})\b/);
-    if (tierMatch) info.tier = parseInt(tierMatch[1], 10);
+    info.name = tooltipText.split(/[\/／\n]/)[0].trim() || cellText.slice(0, 30);
+    // v10 Tier 優先從名稱後綴解析（・二章T6、・三章T8、・改⁵=Tier 8），tooltip 為輔；
+    // 名稱後綴比 tooltip 全文可靠（tooltip 內文可能提及其他 Tier 數字誤判）。
+    const nameTierMatch = info.name.match(/[一二三四]章\s*T(\d+)/) || info.name.match(/\bT(\d{1,2})\b/);
+    if (nameTierMatch) info.tier = parseInt(nameTierMatch[1], 10);
+    else if (/改⁵/.test(info.name)) info.tier = 8; // ・改⁵ 無 T 後綴，tooltip 實測 Tier 8
+    else {
+      const tierMatch = tooltipText.match(/Tier\s*(\d+)/i) || tooltipText.match(/[・·]?\s*[一二三四]章\s*T(\d+)/) || tooltipText.match(/\bT(\d{1,2})\b/);
+      if (tierMatch) info.tier = parseInt(tierMatch[1], 10);
+    }
     for (const q of AUTOSELL_QUALITIES) {
       if (tooltipText.includes(q)) { info.quality = q; break; }
     }
@@ -12631,7 +12639,6 @@
                       (starMatch && parseInt(starMatch[1], 10) > 0));
     // 已插卡只認 tooltip 明示文字，不用 ◆ 等模糊符號（空卡槽也可能顯示 ◆ 類符號誤殺）
     info.carded = /已插卡|插卡中|已鑲嵌|鑲嵌了|卡槽.*已/.test(tooltipText);
-    info.name = tooltipText.split(/[\/／\n]/)[0].trim() || cellText.slice(0, 30);
     // v7 卡片硬性排除（雙重保險之二）：.6 的 isCard 要求 tooltip 含「卡片」且不含部位字眼，
     // 但卡片 tooltip 內文常提及可插部位（武器/飾品等），條件被部位字眼抵銷而誤選卡片。
     // 改為：名稱含「卡片」或 tooltip 類型標示卡片即排除；部位另行解析，部位不明也排除。
@@ -12835,7 +12842,7 @@
       '保護精煉 ' + diag.protectRefined, '保護插卡 ' + diag.protectCarded,
       '已標記 ' + diag.alreadyMarked, '標記未驗證 ' + diag.markUnverified,
       '批量選取 ' + (diag.batchSelected || 0), '取消標記 ' + (diag.batchUnmarked || 0),
-      '未選取 ' + (diag.notSelected || 0)];
+      '未選取 ' + (diag.notSelected || 0), '不明保留 ' + (diag.unknownKept || 0)];
     return '診斷：' + parts.join('／');
   }
 
@@ -12843,7 +12850,7 @@
     const el = document.getElementById('ro-autosell-list');
     if (!el) return;
     const esc = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;');
-    const line = i => esc(i.name) + ' T' + i.tier + ' ' + esc(i.quality) + ' ' + i.price + '點';
+    const line = i => esc(i.name) + ' T' + (i.tier === null ? '?' : i.tier) + ' ' + esc(i.quality || '品質不明') + ' ' + (i.price === null ? '?' : i.price) + '點';
     const head = marked.slice(0, 20).map(line).join('<br>');
     const rest = marked.slice(20).map(line).join('<br>');
     el.innerHTML = (diag ? '<div style="color:#fbbf24;">' + esc(autoSellDiagText(diag)) + '</div>' : '') +
@@ -12995,11 +13002,12 @@
     const qualities = config.autoSellQualities || {};
     const marked = [];
     let expectedTotal = 0;
+    let expectedTotalUnknown = false; // 有保留件價格不明時不以總價核對（只核對件數）
     // v6 診斷統計：檢查總數與跳過原因分布，Dry-run 完成顯示在清單區
     const diag = { checked: 0, card: 0, slotUnknown: 0, tierUnknown: 0, tierTooHigh: 0, qualityUnknown: 0,
       qualityFiltered: 0, equipped: 0, locked: 0, priceZero: 0,
       protectRefined: 0, protectCarded: 0, alreadyMarked: 0, markUnverified: 0,
-      batchSelected: 0, batchUnmarked: 0, notSelected: 0 };
+      batchSelected: 0, batchUnmarked: 0, notSelected: 0, unknownKept: 0 };
     try {
       let dialog = autoSellFindDialog();
       if (!autoSellIsSellDialog(dialog)) {
@@ -13043,18 +13051,25 @@
       const cellSig = cell => (cell.textContent || '').trim().replace(/[✓✔]/g, '');
       // 例外判定完全依面板 config，不寫死：Tier 門檻、勾選品質、保護已精煉/升星開關、
       // 保護已插卡開關；卡片、價格 0、已裝備、上鎖永遠排除。回傳 diag 原因 key 或 ''。
-      const exceptionReason = info => {
-        if (info.isCard) return 'card';                                   // 卡片永遠不賣
-        if (!info.slot) return 'slotUnknown';                              // 部位不明不賣
-        if (info.tier === null) return 'tierUnknown';                      // 讀不到 Tier 不賣
-        if (info.tier >= maxTier) return 'tierTooHigh';                    // 只賣 config 門檻以下
-        if (!info.quality) return 'qualityUnknown';                        // 品質不明不賣
-        if (qualities[info.quality] === false) return 'qualityFiltered';   // 未勾選品質不賣
+      // v10 只取消「確定不符合」者（正面證據）：.9 把 Tier/品質/部位解析不明全當例外，
+      // 批量選取後大量取消勾選、符合條件裝備也被取消。批量路徑（keepUnknown=true）
+      // 在裝備分類內選到的解析不明件保留選取，診斷計「不明保留」；五品質全勾時
+      // 品質不明更不該排除。逐件標記路徑（keepUnknown=false）維持保守：不明不標記。
+      const exceptionReason = (info, keepUnknown) => {
+        if (info.isCard) return 'card';                                   // 名稱含卡片，永遠不賣
+        if (info.tier !== null && info.tier >= maxTier) return 'tierTooHigh'; // Tier 明確 >= 門檻
+        if (info.quality && qualities[info.quality] === false) return 'qualityFiltered'; // 品質明確且未勾選
         if (info.equipped) return 'equipped';                              // 已裝備永遠不賣
         if (info.locked) return 'locked';                                  // 上鎖永遠不賣
-        if (!info.price || info.price <= 0) return 'priceZero';            // 價格 0 永遠不賣
-        if (config.autoSellProtectRefined && info.refined) return 'protectRefined';
-        if (config.autoSellProtectCarded && info.carded) return 'protectCarded';
+        if (info.price !== null && info.price <= 0) return 'priceZero';    // 價格明確 0 永遠不賣
+        if (config.autoSellProtectRefined && info.refined) return 'protectRefined'; // +N/★N>0
+        if (config.autoSellProtectCarded && info.carded) return 'protectCarded';    // tooltip 明示已插卡
+        if (!keepUnknown) {
+          if (!info.slot) return 'slotUnknown';
+          if (info.tier === null) return 'tierUnknown';
+          if (!info.quality) return 'qualityUnknown';
+          if (info.price === null) return 'priceZero';
+        }
         return '';
       };
       // 捲動遍歷目前分類所有格子（虛擬列表），handleCell 逐格處理；元素身分+簽名去重
@@ -13090,7 +13105,7 @@
         const tooltip = await autoSellHoverAndRead(cell);
         const info = autoSellParseItem(cell, tooltip);
         diag.checked++;
-        const reason = exceptionReason(info);
+        const reason = exceptionReason(info, false);
         if (reason) { diag[reason]++; return; }
         if (autoSellCellMarked(cell)) { diag.alreadyMarked++; return; } // 已標記不重複點（避免取消）
         const before = autoSellParseSelected(autoSellFindDialog() || dialog);
@@ -13124,10 +13139,12 @@
         diag.batchSelected++;
         const tooltip = await autoSellHoverAndRead(cell);
         const info = autoSellParseItem(cell, tooltip);
-        const reason = exceptionReason(info);
+        const reason = exceptionReason(info, true); // 只取消確定不符合，不明保留
         if (!reason) {
+          if (!info.slot || info.tier === null || !info.quality || info.price === null) diag.unknownKept++;
           marked.push(info);
-          expectedTotal += info.price;
+          if (info.price === null) expectedTotalUnknown = true;
+          else expectedTotal += info.price;
           return;
         }
         const before = autoSellParseSelected(autoSellFindDialog() || dialog);
@@ -13184,7 +13201,7 @@
       dialog = autoSellFindDialog() || dialog;
       const selected = autoSellParseSelected(dialog);
       const mismatch = !selected || selected.count !== marked.length ||
-        (selected.total !== null && selected.total !== expectedTotal);
+        (!expectedTotalUnknown && selected.total !== null && selected.total !== expectedTotal);
       const summary = '標記 ' + marked.length + ' 件，預估 ' + expectedTotal.toLocaleString() + ' 點' +
         (selected ? '（介面已選 ' + selected.count + ' 個 · ' + (selected.total || 0).toLocaleString() + ' 點）' : '（介面未顯示已選資訊）') +
         (mismatch ? ' ⚠️ 與介面不一致' : ' ✓ 與介面一致');
