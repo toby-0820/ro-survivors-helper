@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RO Survivors 控制中心 (RO Controller) [AutoSell 改版]
 // @namespace    https://github.com/hijacker4163/ro-survivors-helper
-// @version      2.0.18-autosell.7
+// @version      2.0.18-autosell.8
 // @description  RO Survivors 控制中心：整合穩定組隊系統 (隊長自動邀請/隊員原地待命自動同意)、相容台版 HANS / Jerry 伺服器、全方位反作弊與反偵測金鐘罩、戰績持久化統計、智慧走位目標獵殺與多國語言支援｜AutoSell 改版新增：自動賣 T8 以下裝備（礦石商人/裝備商人，品質/Tier 可選，預設 Dry-run）。
 // @author       Martian Rabbit
 // @homepage     https://github.com/hijacker4163/ro-survivors-helper
@@ -21,7 +21,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '2.0.18-autosell.7';
+  const SCRIPT_VERSION = '2.0.18-autosell.8';
 
   let activeBattleGameInstance = null;
   let lastBattleWon = null;
@@ -12526,28 +12526,80 @@
     return fallback;
   }
 
+  // v8 速度優化：hover 後以 60ms 輪詢 tooltip（文字有變就立刻讀），
+  // 一般 60~120ms 讀到；讀不到/未變才補發子元素 hover 再等 120ms。
+  // 舊版固定等 280ms、讀不到再等 420ms，是逐件檢查慢的主因。
+  // 輪詢「文字有變」也避免讀到上一件殘留的 tooltip 誤判 Tier。
   async function autoSellHoverAndRead(cell) {
+    const titleText = cell.getAttribute('title') || cell.getAttribute('data-tip') || '';
+    if (/Tier\s*\d+/i.test(titleText)) return titleText; // title 有完整資訊就不 hover
     const rect = cell.getBoundingClientRect();
     const cx = rect.left + rect.width / 2;
     const cy = rect.top + rect.height / 2;
-    for (const type of ['mouseover', 'mouseenter', 'mousemove']) {
+    const prevText = autoSellReadTooltipText();
+    for (const type of ['mouseover', 'mousemove']) {
       cell.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
     }
-    await autoSellSleep(280);
-    let text = autoSellReadTooltipText();
-    if (!text) {
-      // tooltip 可能較慢出現：再等一輪並對子元素補發 hover
+    let text = '';
+    for (let i = 0; i < 4; i++) {
+      await autoSellSleep(60);
+      text = autoSellReadTooltipText();
+      if (text && text !== prevText) return text;
+    }
+    if (!text || text === prevText) {
+      // tooltip 可能較慢出現（或與上一件同名同文）：對子元素補發 hover 再等一輪
       for (const child of cell.querySelectorAll('*')) {
         child.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
       }
-      await autoSellSleep(420);
+      await autoSellSleep(120);
       text = autoSellReadTooltipText();
     }
-    if (!text) {
-      // 備援：部分介面把說明放在 title 屬性
-      text = cell.getAttribute('title') || cell.getAttribute('data-tip') || '';
+    return text || titleText;
+  }
+
+  // v8 格子預篩：不 hover 就能判定的先跳過（已裝備/上鎖/價格0/保護精煉/品質未勾），
+  // 減少 hover 次數。品質由邊框顏色推估（橘傳說/紫史詩/藍稀有/綠優良/灰普通），
+  // 只用於「未勾選品質」跳過，判不準（回傳空）就不跳過，仍走 tooltip 確認，不誤殺。
+  function autoSellCellBorderQuality(cell) {
+    try {
+      const cs = getComputedStyle(cell);
+      const color = cs.borderTopColor || cs.borderColor || '';
+      const m = color.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+      if (!m) return '';
+      const r = +m[1] / 255, g = +m[2] / 255, b = +m[3] / 255;
+      const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;
+      if (d < 0.12) return '普通'; // 灰階邊框
+      let h;
+      if (max === r) h = ((g - b) / d) % 6;
+      else if (max === g) h = (b - r) / d + 2;
+      else h = (r - g) / d + 4;
+      h = Math.round(h * 60); if (h < 0) h += 360;
+      if (h >= 15 && h < 50) return '傳說';   // 橘
+      if (h >= 250 && h < 320) return '史詩'; // 紫
+      if (h >= 185 && h < 250) return '稀有'; // 藍
+      if (h >= 70 && h < 185) return '優良';  // 綠
+      return '';
+    } catch (e) { return ''; }
+  }
+
+  // 回傳跳過原因 key（對應 diag）或 ''（需 hover 確認）
+  function autoSellCellPrefilter(cell, qualities) {
+    const cellText = (cell.textContent || '').trim();
+    if (cellText.includes('⇄')) return 'equipped';
+    if (cellText.includes('🔒')) return 'locked';
+    const nums = cellText.match(/[\d,]+/g);
+    const price = nums && nums.length ? parseInt(nums[nums.length - 1].replace(/,/g, ''), 10) : null;
+    if (!price || price <= 0) return 'priceZero';
+    if (config.autoSellProtectRefined) {
+      const refineMatch = cellText.match(/\+(\d+)/);
+      const starMatch = cellText.match(/★(\d+)/);
+      if ((refineMatch && parseInt(refineMatch[1], 10) > 0) ||
+          (starMatch && parseInt(starMatch[1], 10) > 0)) return 'protectRefined';
     }
-    return text;
+    const borderQuality = autoSellCellBorderQuality(cell);
+    if (borderQuality && qualities[borderQuality] === false) return 'qualityFiltered';
+    if (autoSellCellMarked(cell)) return 'alreadyMarked';
+    return '';
   }
 
   function autoSellParseItem(cell, tooltipText) {
@@ -12855,7 +12907,7 @@
       autoSellStatus('開啟介面中：切換販賣分頁...');
       if (!autoSellParseSelected(dialog)) {
         const sellTab = autoSellFindByText(dialog, /^販賣$/);
-        if (sellTab) { sellTab.click(); await autoSellSleep(800); }
+        if (sellTab) { sellTab.click(); await autoSellSleep(300); }
       }
       dialog = autoSellFindDialog() || dialog;
       if (!autoSellParseSelected(dialog) && !autoSellFindByText(dialog, /^販賣$/)) {
@@ -12864,7 +12916,7 @@
       }
       // 先清除既有選取，避免誤賣先前手動標記
       const clearBtn = autoSellFindByText(dialog, /^清除選取$/);
-      if (clearBtn) { clearBtn.click(); await autoSellSleep(400); }
+      if (clearBtn) { clearBtn.click(); await autoSellSleep(150); }
 
       // v7 雙重保險之一：只遍歷裝備分類分頁，絕不進「全部」與「卡片」分類。
       // .6 在「全部」遍歷靠 tooltip 判卡片，卡片 tooltip 提及部位字眼使判定失效而誤選卡片。
@@ -12882,10 +12934,10 @@
           continue;
         }
         catBtn.click();
-        await autoSellSleep(700);
+        await autoSellSleep(250); // v8：分類切換等待縮短
         dialog = autoSellFindDialog() || dialog;
         const scroller = autoSellFindScroller(dialog);
-        if (scroller) { scroller.scrollTop = 0; await autoSellSleep(400); }
+        if (scroller && scroller.scrollTop !== 0) { scroller.scrollTop = 0; await autoSellSleep(120); }
         let pass = 0;
         while (!aborted() && pass < 60) {
           pass++;
@@ -12898,6 +12950,9 @@
             if (seen.get(cell) === sig) continue;
             seen.set(cell, sig);
             newInPass++;
+            // v8 預篩：格子就能判定的不 hover（已裝備/上鎖/價格0/保護精煉/品質未勾/已標記）
+            const preReason = autoSellCellPrefilter(cell, qualities);
+            if (preReason) { diag.checked++; diag[preReason]++; continue; }
             const tooltip = await autoSellHoverAndRead(cell);
             const info = autoSellParseItem(cell, tooltip);
             diag.checked++;
@@ -12915,19 +12970,19 @@
             if (autoSellCellMarked(cell)) { diag.alreadyMarked++; continue; } // 已標記不重複點（避免取消）
             const before = autoSellParseSelected(autoSellFindDialog() || dialog);
             cell.click();
-            await autoSellSleep(260);
+            await autoSellSleep(90); // v8：標記驗證等待縮短
             let after = autoSellParseSelected(autoSellFindDialog() || dialog);
             let countUp = !!(before && after && after.count === before.count + 1);
             if (!countUp && !autoSellCellMarked(cell)) {
               // 介面反應可能較慢：再等一輪複查，✓ 或已選 +1 任一成立即計入
-              await autoSellSleep(450);
+              await autoSellSleep(160);
               after = autoSellParseSelected(autoSellFindDialog() || dialog);
               countUp = !!(before && after && after.count === before.count + 1);
             }
             if (countUp || autoSellCellMarked(cell)) {
               marked.push(info);                            // 驗證標記成功才計入
               expectedTotal += info.price;
-              autoSellStatus('標記中：已驗證標記 ' + marked.length + ' 件，預估 ' + expectedTotal.toLocaleString() + ' 點...');
+              if (marked.length % 10 === 0) autoSellStatus('標記中：已驗證標記 ' + marked.length + ' 件，預估 ' + expectedTotal.toLocaleString() + ' 點...'); // v8：狀態更新節流，避免逐件重繪面板拖慢
             } else {
               diag.markUnverified++;
               console.warn('[AutoSell] 標記未成功，不計入：', info.name);
@@ -12936,8 +12991,8 @@
           autoSellStatus('標記中（' + category + '分類第 ' + pass + ' 輪）：已驗證標記 ' + marked.length + ' 件...');
           if (!scroller) break;
           const prevTop = scroller.scrollTop;
-          scroller.scrollTop = Math.min(scroller.scrollHeight, prevTop + Math.max(200, scroller.clientHeight * 0.8));
-          await autoSellSleep(500);
+          scroller.scrollTop = Math.min(scroller.scrollHeight, prevTop + Math.max(240, scroller.clientHeight * 0.95)); // v8：捲動步幅加大、輪次減少
+          await autoSellSleep(180);
           if (scroller.scrollTop === prevTop && newInPass === 0) break; // 已到底且無新格子
           if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4 && newInPass === 0) break;
         }
