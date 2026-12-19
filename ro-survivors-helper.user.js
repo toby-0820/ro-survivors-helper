@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RO Survivors 控制中心 (RO Controller)
 // @namespace    https://github.com/hijacker4163/ro-survivors-helper
-// @version      2.0.24.24
+// @version      2.0.24.25
 // @description  RO Survivors 控制中心：整合穩定組隊系統 (隊長自動邀請/隊員原地待命自動同意)、相容台版 HANS / Jerry 伺服器、全方位反作弊與反偵測金鐘罩、戰績持久化統計、智慧走位目標獵殺與多國語言支援
 // @author       Martian Rabbit
 // @homepage     https://github.com/hijacker4163/ro-survivors-helper
@@ -21,7 +21,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '2.0.24.24';
+  const SCRIPT_VERSION = '2.0.24.25';
 
   let activeBattleGameInstance = null;
   let lastBattleWon = null;
@@ -8004,6 +8004,23 @@
     }
   }
 
+  // 副本王與精英的擲骰：每件先選「需要」，遊戲不讓選需要時改選「蕭貪」
+  // 一次處理全部（含被收進「還有 N 件」的）；隊長分配的列沒有 _pick，不碰
+  function handleRaidLootRolls() {
+    if (!IS_HANS_SERVER || !config.autoLootRoll) return 0;
+    const rows = [...document.querySelectorAll('#rd-roll .rd-it:not(.done)')].filter(row => typeof row._pick === 'function');
+    let picked = 0;
+    for (const row of rows) {
+      const [needBtn, greedBtn] = row.querySelectorAll('.btn-row button');
+      const choice = [needBtn, greedBtn].find(btn => btn && !btn.disabled);
+      if (!choice) continue;
+      choice.click();
+      picked++;
+    }
+    if (picked) updateStatus(`🎲 副本擲骰：已自動選取 ${picked} 件（需要優先，不行就蕭貪）`);
+    return picked;
+  }
+
   function handleInRunDropReveal() {
     if (!config.autoLootRoll) return;
     const dropReveal = document.getElementById('drop-reveal');
@@ -9428,6 +9445,9 @@
       updateStatus(t('status_standby'));
       return;
     }
+
+    // 副本擲骰只有 20 秒，戰鬥中與結算畫面都要處理
+    handleRaidLootRolls();
 
     // 脫離大廳時清空大廳閒置計時，並進行副本局內生命週期追蹤 (確保進圖次數 100% 精準不重覆 +1，並精確偵測中途離開/ESC/斷線)
     if (state === 'IN_COMBAT' || state === 'CARD_PICKER' || state === 'PAUSED') {
@@ -12533,6 +12553,7 @@
               <option value="all_pass" ${config.lootRollMode === 'all_pass' ? 'selected' : ''}>${t('loot_all_pass')}</option>
             </select>
           </div>
+          ${IS_HANS_SERVER ? '<div style="color: #94a3b8; font-size: 11px; padding-top: 4px;">副本固定「需要」優先，不能選才「蕭貪」</div>' : ''}
         </div>
 
         <div class="ro-h-row">
