@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RO Survivors 控制中心 (RO Controller)
 // @namespace    https://github.com/hijacker4163/ro-survivors-helper
-// @version      2.0.24.27
+// @version      2.0.24.28
 // @description  RO Survivors 控制中心：整合穩定組隊系統 (隊長自動邀請/隊員原地待命自動同意)、相容台版 HANS / Jerry 伺服器、全方位反作弊與反偵測金鐘罩、戰績持久化統計、智慧走位目標獵殺與多國語言支援
 // @author       Martian Rabbit
 // @homepage     https://github.com/hijacker4163/ro-survivors-helper
@@ -21,7 +21,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '2.0.24.27';
+  const SCRIPT_VERSION = '2.0.24.28';
 
   let activeBattleGameInstance = null;
   let lastBattleWon = null;
@@ -2028,6 +2028,7 @@
     autoEnterMap: true,       // 自動進入怪獸地圖
     autoRaidQuickJoin: false, // 自動打副本團本（快速加入配對）
     autoRaidName: '',         // 指定副本名稱（空白=目前選取）
+    raidClimbDifficulty: true, // 從能打的最高難度開始，打完再往下補滿 (會花入場費)
     raidFallbackChapter: 0,   // 副本不能打時改打的章節 (0: 自動, 1~5: 指定章節, -1: 不切換)
     partyEnabled: false,      // 👥 組隊功能總開關 (求穩整合版)
     autoAcceptPartyCheck: false, // 🤝 組隊自動同意出發 (相容性保留)
@@ -5118,10 +5119,11 @@
 
   const isRaidMode = () => IS_HANS_SERVER && Boolean(config.autoRaidQuickJoin || config.targetChapter === RAID_CHAPTER);
 
-  // 快速加入用的難度今天還能不能打；難度由玩家在遊戲裡選，這裡不代為更換（入場費不同）
+  // 快速加入用的難度今天還能不能打；沒開「從最難的打起」時，難度以玩家在遊戲裡選的為準
   function canQuickJoinRaid(raid, difficulty) {
     if (RAID_BUSY_REASONS.includes(raid.why)) return true;
     if (difficulty <= 0) return Boolean(raid.ok);
+    if (['rdGuest', 'rdLevel'].includes(raid.why)) return false;
     if ((raid.dmax | 0) < difficulty) return false;
     if (raid.hused == null && !Array.isArray(raid.hu)) return true; // 伺服器沒給次數，交給它擋
     const isHell = difficulty >= 2;
@@ -5129,12 +5131,107 @@
     return (used | 0) < ((isHell ? raid.hday : raid.dday) || 1);
   }
 
-  function raidChoices(state) {
+  // ---- 自動選難度：從已解鎖的最高難度打起，次數用完再往下，直到普通也打滿 ----
+  const RAID_MAX_DIFFICULTY = 5;
+  const RAID_DIFFICULTY_NAMES = ['普通', '惡夢', '地獄Ⅰ', '地獄Ⅱ', '地獄Ⅲ', '地獄Ⅳ'];
+  const RAID_MAX_JOIN_TRIES = 4;            // 連按這麼多次都排不進去（戰力或點數不夠等）就先跳過
+  const RAID_FAIL_SKIP_MS = 30 * 60000;
+  const RAID_SLOW_MS = 10 * 60000;          // 同一個難度排這麼久沒人，就換還沒打完的難度排
+  const RAID_SLOW_SKIP_MS = 60 * 60000;     // 沒人排的難度隔這麼久再試，留時間給其他難度
+  const RAID_DEPART_GRACE_MS = 15000;
+  const raidSkips = new Map();              // 「副本:難度」→ { until, isSlow }
+  let raidJoinTries = { key: '', count: 0 }, raidCounting = null;
+
+  const raidSkipKey = (id, difficulty) => `${id}:${difficulty}`;
+  function skipRaid(id, difficulty, ms, isSlow) {
+    raidSkips.set(raidSkipKey(id, difficulty), { until: Date.now() + ms, isSlow });
+  }
+
+  function raidChoicesAt(state, difficulty) {
     const all = Object.entries((state.info && state.info.raids) || {});
     const want = (config.autoRaidName || '').trim();
     const named = want ? all.filter(([id]) => (RAID_NAMES[id] || '').startsWith(want)) : [];
-    const difficulty = state.info && state.info.qd ? state.qdiff | 0 : 0;
-    return (named.length ? named : all).map(([id, raid]) => ({ id, ok: canQuickJoinRaid(raid, difficulty) }));
+    const isSkipped = id => {
+      const skip = raidSkips.get(raidSkipKey(id, difficulty));
+      return Boolean(skip && skip.until > Date.now());
+    };
+    return (named.length ? named : all).map(([id, raid]) => ({ id, ok: canQuickJoinRaid(raid, difficulty) && !isSkipped(id) }));
+  }
+
+  // 這次要排的難度：由高到低第一個還有副本能打的
+  function raidDifficultyToPlay(state) {
+    if (!(state.info && state.info.qd)) return 0;
+    if (!config.raidClimbDifficulty) return state.qdiff | 0;
+    const firstOpen = () => {
+      for (let d = RAID_MAX_DIFFICULTY; d >= 0; d--) if (raidChoicesAt(state, d).some(c => c.ok)) return d;
+      return -1;
+    };
+    let difficulty = firstOpen();
+    if (difficulty < 0) {
+      // 全部輪過一遍都沒人：從頭再排，不要因此整個停掉
+      for (const [key, skip] of raidSkips) if (skip.isSlow) raidSkips.delete(key);
+      difficulty = firstOpen();
+    }
+    return Math.max(0, difficulty);
+  }
+
+  const raidChoices = state => raidChoicesAt(state, raidDifficultyToPlay(state));
+
+  // 排太久沒人，而且還有別的沒打完：取消這次配對，換下一個難度
+  function rotateSlowRaidQueue() {
+    const state = raidUiState(), pool = state && state.pool;
+    if (!config.raidClimbDifficulty || !pool || state.g || !(state.info && state.info.qd)) return false;
+    if (!raidQueuedAt || Date.now() - raidQueuedAt < RAID_SLOW_MS) return false;
+    const queued = pool.diff | 0, isQueued = (id, d) => d === queued && pool.rids.includes(id);
+    let hasOther = false;
+    for (let d = 0; d <= RAID_MAX_DIFFICULTY && !hasOther; d++) {
+      hasOther = raidChoicesAt(state, d).some(c => c.ok && !isQueued(c.id, d));
+    }
+    const cancel = document.getElementById('rg-chip-x') || document.getElementById('rg-unq');
+    if (!hasOther || !cancel) return false;
+    pool.rids.forEach(id => skipRaid(id, queued, RAID_SLOW_SKIP_MS, true));
+    raidQueuedAt = 0;
+    raidAnyFilterDone = false;
+    cancel.click();
+    showToast(`⚔️ ${RAID_DIFFICULTY_NAMES[queued]}排了 10 分鐘沒人，換別的難度排`, 5000);
+    return true;
+  }
+
+  // 倒數結束卻沒進副本（例如入場費不夠被移出）：先跳過，免得一直進團又被移出
+  function trackRaidDeparture() {
+    if (!isRaidMode()) return;
+    const state = raidUiState(), group = state && state.g, now = Date.now();
+    if (isInRaid()) { raidCounting = null; return; }
+    if (group) {
+      raidCounting = group.state === 'count' ? { id: group.rid, difficulty: group.diff | 0, at: now } : null;
+      return;
+    }
+    if (!raidCounting || now - raidCounting.at < RAID_DEPART_GRACE_MS) return;
+    skipRaid(raidCounting.id, raidCounting.difficulty, RAID_FAIL_SKIP_MS, false);
+    raidCounting = null;
+    showToast('⚔️ 倒數後沒進到副本（可能是點數或戰力不夠），先跳過 30 分鐘', 6000);
+  }
+
+  // 記錄按了快速加入卻排不進去的次數，太多次就先跳過這個副本難度
+  function countRaidJoinTry(id, difficulty) {
+    const key = raidSkipKey(id, difficulty);
+    raidJoinTries = { key, count: raidJoinTries.key === key ? raidJoinTries.count + 1 : 1 };
+    if (raidJoinTries.count < RAID_MAX_JOIN_TRIES) return;
+    skipRaid(id, difficulty, RAID_FAIL_SKIP_MS, false);
+    raidJoinTries = { key: '', count: 0 };
+  }
+
+  // 把遊戲的快速加入難度換成這次要排的；有換回傳 true
+  function setRaidDifficulty(state) {
+    const difficulty = raidDifficultyToPlay(state);
+    if (!config.raidClimbDifficulty || !(state.info && state.info.qd) || (state.qdiff | 0) === difficulty) return false;
+    const select = document.getElementById('rg-q-diff');
+    if (!select) return false;
+    select.value = String(difficulty);
+    select.dispatchEvent(new window.Event('change', { bubbles: true }));
+    raidAnyFilterDone = false;
+    updateStatus(`⚔️ 副本團本：改排【${RAID_DIFFICULTY_NAMES[difficulty]}】...`);
+    return true;
   }
 
   // 回傳副本目前不能打的原因；空字串代表照常打副本（含資料還沒到齊的情況）
@@ -5287,6 +5384,7 @@
     if (blockReason) return leaveRaidForStages(blockReason);
     raidBlockShown = '';
     if (raidReadyTick()) return true;
+    if (rotateSlowRaidQueue()) return true;
     if (canFarmWhileQueued()) return leaveLobbyWhileQueued();
     const visibleBtn = (pred) => [...document.querySelectorAll('button')].find(b => {
       if (b.closest('#ro-helper-panel') || b.disabled || b.classList.contains('hidden')) return false;
@@ -5313,6 +5411,8 @@
     if (nextCard && nextCard.getBoundingClientRect().width > 0) {
       return clickThrottled(nextCard, '⚔️ 副本團本：這個副本已打完，換下一個...');
     }
+    const isQueuedNow = Boolean(raidState && (raidState.pool || raidState.g));
+    if (raidState && !isQueuedNow && setRaidDifficulty(raidState)) return true;
     const quickBtn = visibleBtn(t => t.includes('快速加入'));
     if (quickBtn) {
       const want = (config.autoRaidName || '').trim();
@@ -5332,6 +5432,7 @@
         }
         raidAnyFilterDone = true;
       }
+      if (raidState && !isQueuedNow && Date.now() - raidLastClickAt >= 2500) countRaidJoinTry(raidState.sel, raidDifficultyToPlay(raidState));
       return clickThrottled(quickBtn, '⚔️ 副本團本：點擊快速加入配對...');
     }
     const managerBtn = visibleBtn(t => t.includes('前往遠征副本管理員'));
@@ -9591,6 +9692,7 @@
     // 副本擲骰只有 20 秒，戰鬥中與結算畫面都要處理
     handleRaidLootRolls();
     raidQueueInRunTick();
+    trackRaidDeparture();
 
     // 脫離大廳時清空大廳閒置計時，並進行副本局內生命週期追蹤 (確保進圖次數 100% 精準不重覆 +1，並精確偵測中途離開/ESC/斷線)
     if (state === 'IN_COMBAT' || state === 'CARD_PICKER' || state === 'PAUSED') {
@@ -12583,6 +12685,13 @@
           </div>
           <input type="text" class="ro-h-input" id="ro-h-raid-name" value="${(config.autoRaidName||'').replace(/"/g,'&quot;')}" placeholder="副本名稱（空白=目前選取）" style="width:100%;margin-top:4px;box-sizing:border-box">
           <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 4px;">
+            <span class="ro-h-label" title="從已解鎖的最高難度排起，次數用完再往下補，每個難度打滿；入場費從卡普拉點數扣">從最難的打起，打滿為止</span>
+            <label class="ro-h-switch">
+              <input type="checkbox" id="ro-h-raid-climb" ${config.raidClimbDifficulty ? 'checked' : ''}>
+              <span class="ro-h-slider"></span>
+            </label>
+          </div>
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 4px;">
             <span class="ro-h-label" title="副本維修、次數用完或還在排隊時，先去一般關卡掛機；副本開始或恢復後自動切回">副本不能打／排隊時</span>
             <select class="ro-h-select" id="ro-h-raid-fallback">
               ${[[0, '自動回一般關卡'], [1, '改打第一章'], [2, '改打第二章'], [3, '改打第三章'], [4, '改打第四章'], [5, '改打第五章'], [-1, '留在大廳等']].map(([v, text]) => `<option value="${v}" ${(config.raidFallbackChapter || 0) === v ? 'selected' : ''}>${text}</option>`).join('')}
@@ -13110,6 +13219,8 @@
     const raidQuickCb = document.getElementById('ro-h-raid-quick');
     if (raidQuickCb) raidQuickCb.onchange = () => { config.autoRaidQuickJoin = raidQuickCb.checked; saveConfig(); };
     const raidFallbackSel = document.getElementById('ro-h-raid-fallback');
+    const raidClimbChk = document.getElementById('ro-h-raid-climb');
+    if (raidClimbChk) raidClimbChk.onchange = () => { config.raidClimbDifficulty = raidClimbChk.checked; saveConfig(); };
     if (raidFallbackSel) raidFallbackSel.onchange = () => { config.raidFallbackChapter = parseInt(raidFallbackSel.value, 10) || 0; saveConfig(); };
     const raidNameInput = document.getElementById('ro-h-raid-name');
     if (raidNameInput) raidNameInput.oninput = () => { config.autoRaidName = raidNameInput.value.trim(); saveConfig(); };

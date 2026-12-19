@@ -24,9 +24,9 @@ function setup({ config = {}, state = {}, mt = '', windowOpen = false } = {}) {
   window.RO_RAIDUI = { state: () => full, mt: () => env.mt, ask: () => { env.asks++; } };
   const shop = window.document.getElementById('raidshop');
   window.RO_RAIDNPC = { isOpen: () => !shop.classList.contains('hidden'), close: () => { env.closed++; shop.classList.add('hidden'); } };
-  const cfg = { enabled: true, autoRaidQuickJoin: true, autoRaidName: '', targetChapter: 0, targetStage: 'auto', raidFallbackChapter: 0, ...config };
+  const cfg = { enabled: true, autoRaidQuickJoin: true, autoRaidName: '', targetChapter: 0, targetStage: 'auto', raidFallbackChapter: 0, raidClimbDifficulty: false, ...config };
   const api = Function('window', 'document', 'Date', 'config', 'IS_HANS_SERVER', 'STAGES_CONFIG', 'showToast', 'updateStatus', 'SCRIPT_VERSION',
-    `let raidLastClickAt = 0, raidAnyFilterDone = false;\n${source.slice(start, end)}\nreturn { raidBlockReason, raidQuickJoinTick, stageChapterToPlay, canFarmWhileQueued, raidQueueInRunTick };`
+    `let raidLastClickAt = 0, raidAnyFilterDone = false;\n${source.slice(start, end)}\nreturn { raidBlockReason, raidQuickJoinTick, stageChapterToPlay, canFarmWhileQueued, raidQueueInRunTick, raidDifficultyToPlay, rotateSlowRaidQueue, trackRaidDeparture, raidChoices };`
   )(window, window.document, { now: () => env.now }, cfg, true, STAGES, t => env.toasts.push(t), () => {}, 'test');
   return { ...api, env, state: full, window };
 }
@@ -150,6 +150,65 @@ const pool = { rids: ['r1'] };
   const t = setup({ config: { raidFallbackChapter: -1 }, state: { pool } });
   t.canFarmWhileQueued(); t.env.now += 600000;
   assert.equal(t.canFarmWhileQueued(), false);
+}
+
+// 從已解鎖的最高難度打起，往下補到普通打滿才停
+{
+  const climb = { raidClimbDifficulty: true };
+  const raid = { ok: true, dmax: 3, dused: 0, dday: 1, hu: [0, 0, 0, 0], hday: 1 };
+  const t = setup({ config: climb, state: { info: { qd: true, raids: { r1: raid } } } });
+  assert.equal(t.raidDifficultyToPlay(t.state), 3, 'hardest unlocked first');
+  raid.hu = [0, 1, 0, 0]; assert.equal(t.raidDifficultyToPlay(t.state), 2);
+  raid.dmax = 4; assert.equal(t.raidDifficultyToPlay(t.state), 4, 'newly unlocked level comes first');
+  raid.hu = [1, 1, 1, 0]; assert.equal(t.raidDifficultyToPlay(t.state), 1);
+  raid.dused = 1; assert.equal(t.raidDifficultyToPlay(t.state), 0);
+  assert.equal(t.raidBlockReason(), '');
+  Object.assign(raid, done); assert.match(t.raidBlockReason(), /用完/, 'locked levels are not attempted');
+
+  // 先換難度再按快速加入；一直排不進去就跳過，換下一個副本
+  const raids = { r1: { ...done, dmax: 1, dused: 0, dday: 1, hused: 0 }, r2: { ...done, dmax: 1, dused: 0, dday: 1, hused: 0 } };
+  const u = setup({ windowOpen: true, config: climb, state: { info: { qd: true, raids } } });
+  const shop = u.window.document.getElementById('raidshop');
+  shop.insertAdjacentHTML('beforeend', '<select id="rg-q-diff"><option value="0">0</option><option value="1">1</option></select><button id="rg-quick">⚡ 快速加入</button>');
+  shop.querySelector('select').onchange = e => { u.state.qdiff = +e.target.value; };
+  u.raidQuickJoinTick();
+  assert.equal(u.state.qdiff, 1);
+  assert.deepEqual(u.env.clicks, []);
+  for (let i = 0; i < 4; i++) { u.env.now += 3000; u.raidQuickJoinTick(); }
+  assert.equal(u.env.clicks.filter(c => c === 'rg-quick').length, 4);
+  assert.deepEqual(u.raidChoices(u.state).map(c => c.ok), [false, true]);
+  u.env.now += 3000; u.raidQuickJoinTick();
+  assert.equal(u.env.clicks.at(-1), 'r2');
+}
+
+// 排 10 分鐘沒人就換難度；沒有別的可打時繼續排
+{
+  const raids = { r1: { ok: true, dmax: 1, dused: 0, dday: 1, hused: 0 } };
+  const t = setup({ config: { raidClimbDifficulty: true }, state: { info: { qd: true, raids }, pool: { rids: ['r1'], diff: 1 } } });
+  t.window.document.body.insertAdjacentHTML('beforeend', '<button id="rg-chip-x">取消</button>');
+  t.canFarmWhileQueued();
+  assert.equal(t.rotateSlowRaidQueue(), false);
+  t.env.now += 601000;
+  assert.equal(t.rotateSlowRaidQueue(), true);
+  assert.ok(t.env.clicks.includes('rg-chip-x'));
+  assert.equal(t.raidDifficultyToPlay(t.state), 0);
+  t.state.pool = { rids: ['r1'], diff: 0 };
+  t.canFarmWhileQueued(); t.env.now += 601000;
+  assert.equal(t.rotateSlowRaidQueue(), false, 'the other one is resting: keep the queue');
+  raids.r1.dused = 1; t.state.pool = { rids: ['r1'], diff: 0 };
+  t.canFarmWhileQueued(); t.env.now += 601000;
+  assert.equal(t.rotateSlowRaidQueue(), false, 'nothing else to play: keep the queue');
+}
+
+// 倒數後沒進副本：跳過那個難度；成功進場則不跳過
+for (const entered of [false, true]) {
+  const raids = { r1: { ...done, dmax: 2, dused: 0, dday: 1, hused: 0, hday: 1 } };
+  const t = setup({ config: { raidClimbDifficulty: true }, state: { info: { qd: true, raids }, g: { rid: 'r1', diff: 2, state: 'count' } } });
+  t.window.RO_RAID = { inRaid: () => entered };
+  t.trackRaidDeparture();
+  t.state.g = null;
+  t.env.now += 16000; t.trackRaidDeparture();
+  assert.equal(t.raidDifficultyToPlay(t.state), entered ? 2 : 1);
 }
 
 console.log('raid-fallback: PASS');
