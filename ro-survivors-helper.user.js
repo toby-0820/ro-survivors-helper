@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RO Survivors 控制中心 (RO Controller)
 // @namespace    https://github.com/hijacker4163/ro-survivors-helper
-// @version      2.0.24.26
+// @version      2.0.24.27
 // @description  RO Survivors 控制中心：整合穩定組隊系統 (隊長自動邀請/隊員原地待命自動同意)、相容台版 HANS / Jerry 伺服器、全方位反作弊與反偵測金鐘罩、戰績持久化統計、智慧走位目標獵殺與多國語言支援
 // @author       Martian Rabbit
 // @homepage     https://github.com/hijacker4163/ro-survivors-helper
@@ -21,7 +21,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '2.0.24.26';
+  const SCRIPT_VERSION = '2.0.24.27';
 
   let activeBattleGameInstance = null;
   let lastBattleWon = null;
@@ -5162,6 +5162,93 @@
     return choices.length && !choices.some(c => c.ok) ? '副本今天的次數已用完或條件不符' : '';
   }
 
+  // ---- 排副本時先刷一般關卡 ----
+  // 遊戲允許邊配對邊打關卡：副本開始時會自己存好關卡、拉人進副本，打完再接回原本那場
+  const RAID_QUEUE_WAIT_MS = 20000;         // 先在大廳等一下，馬上配得到就不用進關卡
+  const RAID_QUEUE_LOST_WAIT_MS = 180000;   // 伺服器若在進關卡後取消配對，改成每次先等這麼久
+  const RAID_READY_GAP_MS = 5000;
+  let raidQueuedAt = 0, raidFarmSince = 0, isRaidQueueLost = false, raidReadyAt = 0, raidLeaderShown = null;
+
+  const raidUiState = () => {
+    const ui = window.RO_RAIDUI;
+    return ui && typeof ui.state === 'function' ? ui.state() : null;
+  };
+  const isInRaid = () => Boolean(window.RO_RAID && typeof window.RO_RAID.inRaid === 'function' && window.RO_RAID.inRaid());
+
+  // 已經在排副本（配對中或在團裡等人）而且等了一陣子：可以先去刷關卡
+  function canFarmWhileQueued() {
+    if (!isRaidMode() || config.raidFallbackChapter === RAID_FALLBACK_OFF) return false;
+    const state = raidUiState(), group = state && state.g;
+    if (!state || !(state.pool || group)) { raidQueuedAt = 0; return false; }
+    const now = Date.now();
+    if (!raidQueuedAt) raidQueuedAt = now;
+    if (group) {
+      const me = (group.members || []).find(m => m.aid === state.meAid);
+      // 倒數中就留著等出發；團長要自己按出發，不離開大廳
+      if (group.state === 'count' || group.leader === state.meAid || !me || !me.ready) return false;
+    }
+    return now - raidQueuedAt >= (isRaidQueueLost ? RAID_QUEUE_LOST_WAIT_MS : RAID_QUEUE_WAIT_MS);
+  }
+
+  // 進了團但還沒準備：按「準備好了」（團的視窗收起來時先打開）
+  function raidReadyTick() {
+    const state = raidUiState(), group = state && state.g;
+    if (!group || group.state === 'count' || group.leader === state.meAid) return false;
+    const me = (group.members || []).find(m => m.aid === state.meAid);
+    if (!me || me.ready || Date.now() - raidReadyAt < RAID_READY_GAP_MS) return false;
+    if (!document.getElementById('rg-w-ready') && typeof window.RO_RAIDUI.open === 'function') window.RO_RAIDUI.open();
+    const button = document.getElementById('rg-w-ready');
+    if (!button) return false;
+    raidReadyAt = Date.now();
+    button.click();
+    showToast('⚔️ 副本配到團了，已按準備，出發時會自動進副本', 4000);
+    return true;
+  }
+
+  // 刷關卡途中：確認配對還在、配到團就按準備、收起擋畫面的團視窗
+  function raidQueueInRunTick() {
+    if (!isRaidMode() || document.body.classList.contains('in-lobby')) return;
+    if (isInRaid()) { raidFarmSince = 0; raidQueuedAt = 0; return; }
+    const ui = window.RO_RAIDUI, state = raidUiState(), now = Date.now();
+    if (!state || !raidFarmSince) return;
+    if (now - (state.infoAt || 0) > RAID_INFO_STALE_MS && now - raidAskedAt > RAID_ASK_GAP_MS && typeof ui.ask === 'function') {
+      raidAskedAt = now;
+      ui.ask();
+    }
+    if (!state.g) {
+      if (state.pool || (state.infoAt || 0) <= raidFarmSince) return;
+      raidFarmSince = 0;
+      if (!isRaidQueueLost) showToast('⚔️ 進關卡後副本配對被取消了，之後改成先在大廳等 3 分鐘再去刷關卡', 6000);
+      isRaidQueueLost = true;
+      return;
+    }
+    if (raidReadyTick()) return;
+    if (state.g.leader === state.meAid) {
+      if (raidLeaderShown !== state.g.gid) {
+        raidLeaderShown = state.g.gid;
+        showToast('⚔️ 你是副本團的團長，人到齊後要自己按「倒數出發」', 8000);
+      }
+      return;
+    }
+    const close = document.getElementById('rg-w-close');
+    const me = (state.g.members || []).find(m => m.aid === state.meAid);
+    if (close && me && me.ready) close.click();
+  }
+
+  // 保留配對，只收掉擋住關卡入口的視窗；收乾淨後回傳 false，讓一般關卡流程接手
+  function leaveLobbyWhileQueued() {
+    if (!raidFarmSince) showToast('⚔️ 副本繼續排隊，先去刷關卡；副本開始會自動進去', 4000);
+    raidFarmSince = Date.now();
+    const npc = window.RO_RAIDNPC, close = document.getElementById('rg-w-close');
+    if (close) close.click();
+    if (npc && typeof npc.isOpen === 'function' && npc.isOpen()) {
+      npc.close();
+      updateStatus('⚔️ 副本排隊中，先去刷關卡...');
+      return true;
+    }
+    return false;
+  }
+
   // 收掉副本視窗與配對；畫面收乾淨後回傳 false，讓一般關卡流程接手
   function leaveRaidForStages(reason) {
     if (raidBlockShown !== reason) {
@@ -5199,6 +5286,8 @@
     const blockReason = raidBlockReason();
     if (blockReason) return leaveRaidForStages(blockReason);
     raidBlockShown = '';
+    if (raidReadyTick()) return true;
+    if (canFarmWhileQueued()) return leaveLobbyWhileQueued();
     const visibleBtn = (pred) => [...document.querySelectorAll('button')].find(b => {
       if (b.closest('#ro-helper-panel') || b.disabled || b.classList.contains('hidden')) return false;
       const r = b.getBoundingClientRect();
@@ -5215,7 +5304,7 @@
     const readyBtn = visibleBtn(t => t === '準備好了');
     if (readyBtn) return clickThrottled(readyBtn, '⚔️ 副本團本：已加入團，點擊準備好了...');
     const cancelMatchBtn = visibleBtn(t => t.includes('取消配對'));
-    if (cancelMatchBtn) { raidAnyFilterDone = false; updateStatus('⚔️ 副本團本：配對中，等待適合的團...'); return true; }
+    if (cancelMatchBtn) { raidAnyFilterDone = false; updateStatus(config.raidFallbackChapter === RAID_FALLBACK_OFF ? '⚔️ 副本團本：配對中，等待適合的團...' : '⚔️ 副本團本：配對中，等一下沒配到就先去刷關卡...'); return true; }
     // 目前選的副本打完了，但還有別的可以打：換成可以打的那一個
     const raidState = window.RO_RAIDUI && typeof window.RO_RAIDUI.state === 'function' ? window.RO_RAIDUI.state() : null;
     const choices = raidState ? raidChoices(raidState) : [];
@@ -5370,8 +5459,8 @@
 
     // 2. 關卡清單視窗 (Stages Window)
     if (state === 'STAGES_WINDOW') {
-      // 副本模式：遠征視窗由副本配對流程接管；只有副本不能打時才走一般關卡
-      if (isRaidMode() && !raidBlockReason()) return;
+      // 副本模式：遠征視窗由副本配對流程接管；只有副本不能打、或排隊中先刷關卡時才走一般關卡
+      if (isRaidMode() && !raidBlockReason() && !canFarmWhileQueued()) return;
       if (config.partyEnabled || config.autoReParty) {
         const partyStatus = checkPartyReadiness();
         if (partyStatus.inParty && partyStatus.isLeader && !partyStatus.ready) {
@@ -9501,6 +9590,7 @@
 
     // 副本擲骰只有 20 秒，戰鬥中與結算畫面都要處理
     handleRaidLootRolls();
+    raidQueueInRunTick();
 
     // 脫離大廳時清空大廳閒置計時，並進行副本局內生命週期追蹤 (確保進圖次數 100% 精準不重覆 +1，並精確偵測中途離開/ESC/斷線)
     if (state === 'IN_COMBAT' || state === 'CARD_PICKER' || state === 'PAUSED') {
@@ -12493,7 +12583,7 @@
           </div>
           <input type="text" class="ro-h-input" id="ro-h-raid-name" value="${(config.autoRaidName||'').replace(/"/g,'&quot;')}" placeholder="副本名稱（空白=目前選取）" style="width:100%;margin-top:4px;box-sizing:border-box">
           <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 4px;">
-            <span class="ro-h-label" title="副本維修或今天次數用完時，自動回一般關卡掛機；副本恢復後自動切回">副本不能打時</span>
+            <span class="ro-h-label" title="副本維修、次數用完或還在排隊時，先去一般關卡掛機；副本開始或恢復後自動切回">副本不能打／排隊時</span>
             <select class="ro-h-select" id="ro-h-raid-fallback">
               ${[[0, '自動回一般關卡'], [1, '改打第一章'], [2, '改打第二章'], [3, '改打第三章'], [4, '改打第四章'], [5, '改打第五章'], [-1, '留在大廳等']].map(([v, text]) => `<option value="${v}" ${(config.raidFallbackChapter || 0) === v ? 'selected' : ''}>${text}</option>`).join('')}
             </select>

@@ -26,9 +26,9 @@ function setup({ config = {}, state = {}, mt = '', windowOpen = false } = {}) {
   window.RO_RAIDNPC = { isOpen: () => !shop.classList.contains('hidden'), close: () => { env.closed++; shop.classList.add('hidden'); } };
   const cfg = { enabled: true, autoRaidQuickJoin: true, autoRaidName: '', targetChapter: 0, targetStage: 'auto', raidFallbackChapter: 0, ...config };
   const api = Function('window', 'document', 'Date', 'config', 'IS_HANS_SERVER', 'STAGES_CONFIG', 'showToast', 'updateStatus', 'SCRIPT_VERSION',
-    `let raidLastClickAt = 0, raidAnyFilterDone = false;\n${source.slice(start, end)}\nreturn { raidBlockReason, raidQuickJoinTick, stageChapterToPlay };`
+    `let raidLastClickAt = 0, raidAnyFilterDone = false;\n${source.slice(start, end)}\nreturn { raidBlockReason, raidQuickJoinTick, stageChapterToPlay, canFarmWhileQueued, raidQueueInRunTick };`
   )(window, window.document, { now: () => env.now }, cfg, true, STAGES, t => env.toasts.push(t), () => {}, 'test');
-  return { ...api, env, state: full };
+  return { ...api, env, state: full, window };
 }
 
 // 還能打、資料沒到、在團裡或配對中：照常打副本
@@ -97,5 +97,59 @@ assert.equal(setup({ config: { autoRaidQuickJoin: false, targetChapter: 0 } }).s
 
 // 選「留在大廳等」就不切換
 assert.equal(setup({ mt: '維修', config: { raidFallbackChapter: -1 } }).raidBlockReason(), '');
+
+// 排隊 20 秒沒配到：收掉視窗但保留配對，放行去刷關卡
+const pool = { rids: ['r1'] };
+{
+  const t = setup({ windowOpen: true, state: { pool } });
+  t.raidQuickJoinTick();
+  assert.equal(t.env.closed, 0, 'wait in the lobby first');
+  t.env.now += 21000;
+  assert.equal(t.raidQuickJoinTick(), true);
+  assert.equal(t.env.closed, 1);
+  assert.equal(t.raidQuickJoinTick(), false, 'stage flow takes over');
+  assert.equal(t.canFarmWhileQueued(), true);
+  assert.ok(!t.env.clicks.includes('rg-unq'), 'must stay in the queue');
+
+  // 關卡中配到團：按一次準備；倒數時不再去刷關卡
+  const body = t.window.document.body;
+  body.classList.remove('in-lobby');
+  t.env.now += 1000;
+  const me = { aid: 7, ready: false };
+  Object.assign(t.state, { pool: null, meAid: 7, g: { gid: 1, leader: 1, state: 'recruit', members: [{ aid: 1 }, me] } });
+  t.window.RO_RAIDUI.open = () => body.insertAdjacentHTML('beforeend', '<button id="rg-w-ready">準備好了</button><button id="rg-w-close">收起</button>');
+  t.raidQueueInRunTick(); t.raidQueueInRunTick();
+  assert.equal(t.env.clicks.filter(c => c === 'rg-w-ready').length, 1);
+  me.ready = true;
+  t.env.now += 6000;
+  t.raidQueueInRunTick();
+  assert.equal(t.env.clicks.filter(c => c === 'rg-w-ready').length, 1, 'must not toggle ready off');
+  assert.ok(t.env.clicks.includes('rg-w-close'));
+  assert.equal(t.canFarmWhileQueued(), true);
+  t.state.g.state = 'count';
+  assert.equal(t.canFarmWhileQueued(), false);
+  t.state.g = { ...t.state.g, state: 'recruit', leader: 7 };
+  assert.equal(t.canFarmWhileQueued(), false, 'leader stays to depart');
+}
+
+// 伺服器在進關卡後取消配對：下次先等 3 分鐘
+{
+  const t = setup({ state: { pool } });
+  t.canFarmWhileQueued(); t.env.now += 21000; t.raidQuickJoinTick();
+  t.window.document.body.classList.remove('in-lobby');
+  Object.assign(t.state, { pool: null, infoAt: t.env.now + 500 });
+  t.env.now += 1000; t.raidQueueInRunTick();
+  t.window.document.body.classList.add('in-lobby');
+  t.canFarmWhileQueued(); t.state.pool = pool; t.canFarmWhileQueued();
+  t.env.now += 60000; assert.equal(t.canFarmWhileQueued(), false);
+  t.env.now += 121000; assert.equal(t.canFarmWhileQueued(), true);
+}
+
+// 選「留在大廳等」就一直等
+{
+  const t = setup({ config: { raidFallbackChapter: -1 }, state: { pool } });
+  t.canFarmWhileQueued(); t.env.now += 600000;
+  assert.equal(t.canFarmWhileQueued(), false);
+}
 
 console.log('raid-fallback: PASS');
