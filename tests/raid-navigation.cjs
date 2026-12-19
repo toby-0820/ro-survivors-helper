@@ -1,0 +1,200 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+
+const source = fs.readFileSync('ro-survivors-helper.user.js', 'utf8');
+const cut = (from, to) => {
+  const start = source.indexOf(from), end = source.indexOf(to, start);
+  assert.ok(start >= 0 && end > start, `missing section: ${from}`);
+  return source.slice(start, end);
+};
+const CELL = 32;
+const center = c => (c + 0.5) * CELL;
+
+// 地形介面與遊戲相同；可用 RAID_WALK_CLASS 指向遊戲本體的類別做交叉驗證
+class GridWalk {
+  constructor(w, h, mask) { Object.assign(this, { w, h, mask, warpCells: null, warpFrom: [], warpTo: [], closed: new Set() }); }
+  cellOf(x, y) {
+    const cx = Math.floor(x / CELL), cy = Math.floor(y / CELL);
+    return cx < 0 || cy < 0 || cx >= this.w || cy >= this.h ? -1 : cy * this.w + cx;
+  }
+  setWarps(warps) { this.warpFrom = warps.map(v => v.from); this.warpTo = warps.map(v => v.to); this.build(); }
+  build() {
+    this.warpCells = new Uint8Array(this.w * this.h);
+    this.warpFrom.forEach(([x, y], i) => {
+      if (this.closed.has(i)) return;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const c = (y + dy) * this.w + x + dx;
+        if (this.mask[c]) this.warpCells[c] = i + 1;
+      }
+    });
+  }
+  setWarpOpen(i, open) { if (open) this.closed.delete(i); else this.closed.add(i); this.build(); }
+  walkable(x, y) { const c = this.cellOf(x, y); return c >= 0 && this.mask[c] === 1; }
+  nearestWalkable(x, y) { return [x, y]; }
+  lineClear(x0, y0, x1, y1) {
+    const n = Math.max(1, Math.ceil(Math.hypot(x1 - x0, y1 - y0) / (CELL / 3)));
+    for (let i = 1; i <= n; i++) if (!this.walkable(x0 + (x1 - x0) * i / n, y0 + (y1 - y0) * i / n)) return false;
+    return true;
+  }
+}
+const Walk = process.env.RAID_WALK_CLASS ? require(process.env.RAID_WALK_CLASS) : GridWalk;
+
+// 兩個互不相連的房間：A (x 1..28) 與 B (x 41..78)，A 中間有一道只留下方缺口的牆
+function makeWalk() {
+  const w = 80, h = 40, mask = new Uint8Array(w * h);
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+    if (x > 28 && x < 41) continue;
+    if (x === 14 && y < 34) continue;
+    mask[y * w + x] = 1;
+  }
+  const walk = new Walk(w, h, mask);
+  walk.setWarps([{ name: 'A>B', from: [25, 5], to: [45, 20] }, { name: 'B>A', from: [43, 30], to: [20, 10] }]);
+  return walk;
+}
+
+let now = 0;
+const window = {};
+const statuses = [];
+const api = Function('window', 'performance', 'updateStatus', 'config', `
+  let combatAnchor = null, orbitalAngle = 0, orbitalAngularSpeed = 1.2, currentMovementTarget = null, lastUserManualMoveTime = -1e9;
+  const document = { getElementById: () => null };
+  const maintainBattleSecurityGuard = () => {}, handleMoonlightBellGuard = () => false, logMovementConsole = () => {};
+  const getActiveBattleGame = () => window.game;
+  ${cut('  // ==== 副本導航 (raid navigation) 開始', '  function raidQuickJoinTick()')}
+  ${cut('  function classifyPriorityEnemy(', '  /**\n   * 主循環 (Main Loop)'.replace(/\n/g, source.includes('\r\n') ? '\r\n' : '\n'))}
+  return { getRaidContext, watchRaidTelegraphs, raidTelegraphDepth, updateBattleMovement, anchor: () => combatAnchor };
+`)(window, { now: () => now }, s => statuses.push(s), { movementMode: 'smart_loot' });
+
+function makeGame({ x, y }, raid = true) {
+  const game = {
+    state: 'playing', hp: 100, stats: { maxHp: 100 }, player: { x: center(x), y: center(y), dead: false },
+    walk: makeWalk(), enemies: [], pickups: [], fx: [], movePath: null, touchMove: { x: 0, y: 0 }, moveToCalls: 0,
+    moveTo(tx, ty) { this.moveToCalls++; this.movePath = [{ x: tx, y: ty }]; }
+  };
+  window.game = game;
+  window.__RDF = raid ? { game, T: new Map(), state: 'run', zone: 0, zi: { z: 0 }, arrow: null, skew: 0 } : undefined;
+  return game;
+}
+function addTarget(game, id, kind, cx, cy) {
+  const enemy = { x: center(cx), y: center(cy), hp: 1e9, maxHp: 1e9, roT: id, def: { id, name: id, radius: 24, boss: kind === 'obj' ? undefined : 'mvp' } };
+  game.enemies.push(enemy);
+  window.__RDF?.T.set(id, { alive: true, e: enemy, info: { id, kind, name: id } });
+  return enemy;
+}
+// 模擬遊戲：每 320ms 決策一次，其間沿 movePath 前進並處理傳送點
+function run(game, seconds, onTick = () => {}) {
+  for (let t = 0; t < seconds * 1000; t += 320) {
+    api.updateBattleMovement('副本');
+    onTick(game);
+    for (let f = 0; f < 20; f++) {
+      now += 16;
+      const p = game.player, path = game.movePath;
+      while (path && path.length && Math.hypot(path[0].x - p.x, path[0].y - p.y) < 6) path.shift();
+      if (!path || !path.length) continue;
+      const d = Math.hypot(path[0].x - p.x, path[0].y - p.y), nx = p.x + (path[0].x - p.x) / d * 4, ny = p.y + (path[0].y - p.y) / d * 4;
+      // 與遊戲 walk.resolve 相同：擦到牆角時沿牆滑動
+      if (game.walk.walkable(nx, ny)) { p.x = nx; p.y = ny; }
+      else if (game.walk.walkable(nx, p.y)) p.x = nx;
+      else if (game.walk.walkable(p.x, ny)) p.y = ny;
+      const warp = game.walk.warpCells[game.walk.cellOf(p.x, p.y)];
+      if (warp) { const [tx, ty] = game.walk.warpTo[warp - 1]; p.x = center(tx); p.y = center(ty); game.movePath = null; }
+    }
+  }
+}
+const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+// 1. 王在另一個只能靠傳送點抵達的房間：要繞過牆、走進傳送點、跑到王旁邊
+{
+  const game = makeGame({ x: 5, y: 5 });
+  const boss = addTarget(game, 'boss', 'boss', 70, 10);
+  run(game, 40);
+  assert.ok(distance(game.player, boss) < 500, `should reach the boss, got ${distance(game.player, boss)}`);
+  assert.ok(distance(api.anchor(), game.player) < 700, 'anchor must follow, not stay at the entrance');
+}
+
+// 2. 門還沒開：不可去撞牆找王，要先打走得到的目標（含沒有 boss 標記的物件）
+{
+  const game = makeGame({ x: 5, y: 5 });
+  game.walk.setWarpOpen(0, false);
+  addTarget(game, 'boss', 'boss', 70, 10);
+  const obj = addTarget(game, 'altar', 'obj', 24, 30);
+  run(game, 20);
+  assert.ok(distance(game.player, obj) < 400, 'should go to the reachable objective');
+  assert.ok(game.player.x < center(29));
+}
+
+// 3. 清完一區、下一區目標尚未出現：跟著「下一區」位置走，到了之後不再往回走（連打兩場都要有效）
+for (let round = 0; round < 2; round++) {
+  const game = makeGame({ x: 5, y: 5 });
+  window.__RDF.arrow = { x: center(46), y: center(20), zone: 1 };
+  run(game, 30);
+  assert.ok(game.player.x > center(40), 'should enter the next zone');
+  const elite = addTarget(game, 'elite', 'elite', 70, 35);
+  run(game, 15);
+  assert.ok(distance(game.player, elite) < 400, 'should leave the entrance and hunt the new target');
+}
+
+// 4. 守點圈：沒有目標時要站進去
+{
+  const game = makeGame({ x: 5, y: 5 });
+  window.__RDF.zi.hold = { at: [22, 30], r: 5, secs: 40, acc: 0 };
+  run(game, 20);
+  assert.ok(distance(game.player, { x: center(22), y: center(30) }) <= 5 * CELL, 'should stand in the circle');
+}
+
+// 5. 趕路閃招：路上的紅圈生效時人不能在圈內；結束後要繼續前進
+{
+  const game = makeGame({ x: 44, y: 20 });
+  const boss = addTarget(game, 'boss', 'boss', 76, 20);
+  let drawn = 0;
+  window.RO_WBTT = () => { drawn++; return 'ok'; };
+  api.watchRaidTelegraphs();
+  api.watchRaidTelegraphs();
+  const circle = { kind: 'circle', x: center(54), y: center(20), r: 180 };
+  assert.equal(window.RO_WBTT(game, boss, circle, 2500, () => {}, () => {}), 'ok');
+  assert.equal(drawn, 1, 'the warning must still be drawn exactly once');
+  run(game, 2.5, g => assert.ok(distance(g.player, circle) > circle.r + 10, 'must stay out of the warned circle'));
+  run(game, 12);
+  assert.ok(distance(game.player, boss) < 500, 'should continue to the boss afterwards');
+
+  // 站在圈內時要跑出去
+  const under = { kind: 'circle', x: game.player.x, y: game.player.y, r: 120 };
+  window.RO_WBTT(game, boss, under, 2500, () => {}, () => {});
+  run(game, 2.2);
+  assert.equal(api.raidTelegraphDepth(under, game.player.x, game.player.y) > 35, false, 'must leave a circle drawn on the player');
+}
+
+// 6. 即死鐘的安全圈是要站進去的，不能當成危險躲開
+{
+  const game = makeGame({ x: 60, y: 10 });
+  const boss = addTarget(game, 'boss', 'boss', 62, 10);
+  const spot = { x: center(62), y: center(28) };
+  window.RO_WBTT(game, boss, { kind: 'circle', ...spot, r: 150 }, 6000, () => {}, () => {});
+  window.__RDF.safe = { spots: [spot], r: 150, until: Date.now() + 60000 };
+  run(game, 5);
+  assert.ok(distance(game.player, spot) < 150, 'must be inside the safe circle');
+}
+
+// 7. 四種預警形狀
+{
+  const depth = api.raidTelegraphDepth;
+  assert.ok(depth({ kind: 'line', x: 0, y: 0, ang: 0, len: 500, w: 80 }, 250, 10) > 0);
+  assert.equal(depth({ kind: 'line', x: 0, y: 0, ang: 0, len: 500, w: 80 }, 250, 90), 0);
+  assert.equal(depth({ kind: 'ring', x: 0, y: 0, r: 400, r0: 200 }, 0, 0), 0);
+  assert.ok(depth({ kind: 'ring', x: 0, y: 0, r: 400, r0: 200 }, 300, 0) > 0);
+  assert.ok(depth({ kind: 'cone', x: 0, y: 0, r: 400, ang: 0, half: 0.5 }, 300, 0) > 0);
+  assert.equal(depth({ kind: 'cone', x: 0, y: 0, r: 400, ang: 0, half: 0.5 }, -200, 0), 0);
+}
+
+// 8. 一般關卡、或殘留上一場副本的資料時，一律走原本的 moveTo 邏輯
+for (const stale of [false, true]) {
+  const game = makeGame({ x: 44, y: 5 }, false);
+  if (stale) window.__RDF = { game: {}, T: new Map(), state: 'run' };
+  game.enemies.push({ x: center(76), y: center(35), hp: 100, maxHp: 100, def: { id: 'mvp', name: 'mvp', boss: 'mvp' } });
+  assert.equal(api.getRaidContext(game), null);
+  api.updateBattleMovement('地圖');
+  assert.equal(game.moveToCalls, 1);
+  assert.match(statuses.at(-1), /鎖定目標/);
+}
+
+console.log('raid-navigation: PASS');
