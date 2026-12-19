@@ -197,4 +197,23 @@ for (const stale of [false, true]) {
   assert.match(statuses.at(-1), /鎖定目標/);
 }
 
+// 9. 副本不看血量：瀕死、旁邊有肉也照樣往王前進；一般關卡仍會先找肉
+{
+  const game = makeGame({ x: 5, y: 5 });
+  const boss = addTarget(game, 'boss', 'boss', 70, 10);
+  game.hp = 5;
+  game.pickups.push({ kind: 'meat', x: center(3), y: center(3) });
+  run(game, 40);
+  assert.ok(distance(game.player, boss) < 500, 'low HP must not stop the run to the boss');
+  game.pickups.push({ kind: 'meat', x: center(44), y: center(35) });
+  run(game, 10);
+  assert.ok(distance(game.player, boss) < 500, 'low HP must not pull the player off the boss');
+
+  const normal = makeGame({ x: 44, y: 5 }, false);
+  normal.hp = 5;
+  normal.pickups.push({ kind: 'meat', x: center(60), y: center(5) });
+  api.updateBattleMovement('地圖');
+  assert.match(statuses.at(-1), /肉塊/);
+}
+
 console.log('raid-navigation: PASS');

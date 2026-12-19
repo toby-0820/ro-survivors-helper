@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RO Survivors 控制中心 (RO Controller)
 // @namespace    https://github.com/hijacker4163/ro-survivors-helper
-// @version      2.0.24.22
+// @version      2.0.24.23
 // @description  RO Survivors 控制中心：整合穩定組隊系統 (隊長自動邀請/隊員原地待命自動同意)、相容台版 HANS / Jerry 伺服器、全方位反作弊與反偵測金鐘罩、戰績持久化統計、智慧走位目標獵殺與多國語言支援
 // @author       Martian Rabbit
 // @homepage     https://github.com/hijacker4163/ro-survivors-helper
@@ -21,7 +21,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '2.0.24.22';
+  const SCRIPT_VERSION = '2.0.24.23';
 
   let activeBattleGameInstance = null;
   let lastBattleWon = null;
@@ -8950,7 +8950,8 @@
     // 當前生命低於 40% 時進入瀕死求生機制：
     //  - 若場上有肉：將肉塊設為唯一最高吸引力 (Attraction)！
     //  - 若場上無肉：全面啟動避群求生模式，以避開怪群與危險為唯一首要目標！
-    const isCriticalHp = hpRate < 0.40;
+    // 副本有目標時不看血量：不逃跑、不繞去找肉
+    const isCriticalHp = !raidGoal && hpRate < 0.40;
 
     // 尋找最佳拾取物評分
     let bestItem = null;
@@ -9106,10 +9107,9 @@
     }
 
     // ==========================================
-    // 情境分支 0：副本趕路（安全圈最優先；瀕死時先讓給求生與找肉）
+    // 情境分支 0：副本趕路（安全圈最優先；不看血量，一律往目標前進）
     // ==========================================
-    if (raidGoal && (raidGoal.kind === 'safe' || !isCriticalHp) &&
-        travelInRaid(game, raidGoal, raidFloodMap, raidShapes, enemies, mapLabel)) {
+    if (raidGoal && travelInRaid(game, raidGoal, raidFloodMap, raidShapes, enemies, mapLabel)) {
       return true;
     }
 
@@ -9156,7 +9156,7 @@
     // ==========================================
     if (priorityTarget && activeBoss && typeof activeBoss.x === 'number' && typeof activeBoss.y === 'number') {
       // 若瀕死緊急吃肉或有極近高優物品才優先拿，否則全神貫注鎖定優先目標
-      if (bestItem && (isCriticalHp || bestScore >= 5000000)) {
+      if (!raidGoal && bestItem && (isCriticalHp || bestScore >= 5000000)) {
         currentMovementTarget = bestItem;
         const safeTarget = getSafeEvasionTarget(bestItem.x, bestItem.y, 75);
         issueMoveOrder(safeTarget.x, safeTarget.y);
