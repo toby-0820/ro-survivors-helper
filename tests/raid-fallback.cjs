@@ -1,0 +1,101 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { JSDOM } = require('jsdom');
+
+const source = fs.readFileSync('ro-survivors-helper.user.js', 'utf8');
+const start = source.indexOf('  // ==== 副本不能打時改打一般關卡 開始');
+const end = source.indexOf('  function handleEnterMap()', start);
+assert.ok(start > 0 && end > start);
+
+const STAGES = [{ id: 'auto', index: -1, chapter: 0 }, { id: 'sewer', index: 1, chapter: 1 }, { id: 'c2_nif', index: 4, chapter: 2 }];
+const done = { ok: false, done: true, why: 'rdDone' };
+const ready = { ok: true };
+const NOW = 1e12;
+
+function setup({ config = {}, state = {}, mt = '', windowOpen = false } = {}) {
+  const { window } = new JSDOM(`<body class="in-lobby"><div id="ch-tabs">
+    <button data-chtab="1">第一章</button><button data-chtab="2">第二章</button><button data-chtab="3">第三章 🔒</button>
+    <button data-chtab="99" class="primary">副本</button></div>
+    <div id="raidshop" class="${windowOpen ? '' : 'hidden'}"><div id="rs-list"><button data-rid="r1">獸人的記憶</button><button data-rid="r2">章魚洞穴</button></div></div></body>`);
+  window.HTMLElement.prototype.getBoundingClientRect = function () { return { width: this.closest('.hidden') ? 0 : 10, height: this.closest('.hidden') ? 0 : 10 }; };
+  const env = { now: NOW, asks: 0, closed: 0, toasts: [], clicks: [], mt };
+  window.document.addEventListener('click', e => env.clicks.push(e.target.dataset.rid || e.target.dataset.chtab || e.target.id));
+  const full = { on: true, closed: false, infoAt: NOW, info: { raids: { r1: ready, r2: ready } }, g: null, pool: null, sel: 'r1', qdiff: 0, ...state };
+  window.RO_RAIDUI = { state: () => full, mt: () => env.mt, ask: () => { env.asks++; } };
+  const shop = window.document.getElementById('raidshop');
+  window.RO_RAIDNPC = { isOpen: () => !shop.classList.contains('hidden'), close: () => { env.closed++; shop.classList.add('hidden'); } };
+  const cfg = { enabled: true, autoRaidQuickJoin: true, autoRaidName: '', targetChapter: 0, targetStage: 'auto', raidFallbackChapter: 0, ...config };
+  const api = Function('window', 'document', 'Date', 'config', 'IS_HANS_SERVER', 'STAGES_CONFIG', 'showToast', 'updateStatus', 'SCRIPT_VERSION',
+    `let raidLastClickAt = 0, raidAnyFilterDone = false;\n${source.slice(start, end)}\nreturn { raidBlockReason, raidQuickJoinTick, stageChapterToPlay };`
+  )(window, window.document, { now: () => env.now }, cfg, true, STAGES, t => env.toasts.push(t), () => {}, 'test');
+  return { ...api, env, state: full };
+}
+
+// 還能打、資料沒到、在團裡或配對中：照常打副本
+assert.equal(setup().raidBlockReason(), '');
+assert.equal(setup({ state: { info: null } }).raidBlockReason(), '');
+assert.equal(setup({ state: { info: { raids: { r1: done } }, pool: { rids: ['r1'] } } }).raidBlockReason(), '');
+assert.equal(setup({ state: { info: { raids: { r1: { ok: false, why: 'rdBusy' } } } } }).raidBlockReason(), '');
+
+// 維修：關掉副本視窗、只通知一次、放行一般關卡；恢復後自動切回副本
+{
+  const t = setup({ mt: '伺服器即將維修', windowOpen: true });
+  assert.equal(t.raidQuickJoinTick(), true);
+  assert.equal(t.env.closed, 1);
+  assert.equal(t.raidQuickJoinTick(), false);
+  assert.equal(t.env.toasts.length, 1);
+  t.env.mt = '';
+  assert.equal(t.raidBlockReason(), '');
+  assert.equal(t.raidQuickJoinTick(), true, 'should return to the raid flow');
+}
+
+// 次數：全部打完才切；只剩一個沒打完就換去打那一個
+assert.match(setup({ state: { info: { raids: { r1: done, r2: done } } } }).raidBlockReason(), /次數已用完/);
+{
+  const t = setup({ windowOpen: true, state: { info: { raids: { r1: done, r2: ready } } } });
+  assert.equal(t.raidQuickJoinTick(), true);
+  assert.deepEqual(t.env.clicks, ['r2']);
+}
+
+// 指定副本打完就切，不看別的副本
+assert.match(setup({ config: { autoRaidName: '獸人' }, state: { info: { raids: { r1: done, r2: ready } } } }).raidBlockReason(), /次數已用完/);
+
+// 玩家選惡夢、地獄時看該難度自己的次數
+{
+  const raids = { r1: { ...done, dmax: 3, dused: 1, dday: 1, hu: [1, 0, 0, 0], hday: 1 } };
+  const at = qdiff => setup({ state: { qdiff, info: { qd: true, raids } } }).raidBlockReason();
+  assert.match(at(1), /用完/);
+  assert.match(at(2), /用完/);
+  assert.equal(at(3), '');
+  assert.match(at(4), /用完/, 'locked difficulty is not playable');
+}
+
+// 沒開放：剛連線先等 30 秒
+{
+  const t = setup({ state: { on: false } });
+  assert.equal(t.raidBlockReason(), '');
+  for (let i = 0; i < 16; i++) { t.env.now += 2000; t.raidBlockReason(); }
+  assert.match(t.raidBlockReason(), /沒有開放/);
+}
+
+// 資料過期才重問，而且有間隔；隔天次數重置靠這個發現
+{
+  const t = setup({ state: { infoAt: NOW - 61000 } });
+  t.raidBlockReason(); t.raidBlockReason();
+  assert.equal(t.env.asks, 1);
+  t.env.now += 11000; t.raidBlockReason();
+  assert.equal(t.env.asks, 2);
+}
+
+// 章節：自動選最高已解鎖，或用指定關卡／備援章節；上鎖的不選
+assert.equal(setup().stageChapterToPlay(), 2);
+assert.equal(setup({ config: { targetStage: 'sewer' } }).stageChapterToPlay(), 1);
+assert.equal(setup({ config: { targetChapter: 99, raidFallbackChapter: 1 } }).stageChapterToPlay(), 1);
+assert.equal(setup({ config: { raidFallbackChapter: 3 } }).stageChapterToPlay(), 2);
+assert.equal(setup({ config: { targetChapter: 1 } }).stageChapterToPlay(), 1);
+assert.equal(setup({ config: { autoRaidQuickJoin: false, targetChapter: 0 } }).stageChapterToPlay(), 0);
+
+// 選「留在大廳等」就不切換
+assert.equal(setup({ mt: '維修', config: { raidFallbackChapter: -1 } }).raidBlockReason(), '');
+
+console.log('raid-fallback: PASS');

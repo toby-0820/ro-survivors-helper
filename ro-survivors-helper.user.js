@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RO Survivors 控制中心 (RO Controller)
 // @namespace    https://github.com/hijacker4163/ro-survivors-helper
-// @version      2.0.24.23
+// @version      2.0.24.24
 // @description  RO Survivors 控制中心：整合穩定組隊系統 (隊長自動邀請/隊員原地待命自動同意)、相容台版 HANS / Jerry 伺服器、全方位反作弊與反偵測金鐘罩、戰績持久化統計、智慧走位目標獵殺與多國語言支援
 // @author       Martian Rabbit
 // @homepage     https://github.com/hijacker4163/ro-survivors-helper
@@ -21,7 +21,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '2.0.24.23';
+  const SCRIPT_VERSION = '2.0.24.24';
 
   let activeBattleGameInstance = null;
   let lastBattleWon = null;
@@ -2028,6 +2028,7 @@
     autoEnterMap: true,       // 自動進入怪獸地圖
     autoRaidQuickJoin: false, // 自動打副本團本（快速加入配對）
     autoRaidName: '',         // 指定副本名稱（空白=目前選取）
+    raidFallbackChapter: 0,   // 副本不能打時改打的章節 (0: 自動, 1~5: 指定章節, -1: 不切換)
     partyEnabled: false,      // 👥 組隊功能總開關 (求穩整合版)
     autoAcceptPartyCheck: false, // 🤝 組隊自動同意出發 (相容性保留)
     autoReParty: false,          // 👥 場次結束自動退隊並重新組隊 (相容性保留)
@@ -5060,9 +5061,99 @@
   }
   // ==== 副本導航結束 ====
 
+  // ==== 副本不能打時改打一般關卡 開始 ====
+  const RAID_CHAPTER = 99;
+  const RAID_FALLBACK_OFF = -1;
+  const RAID_INFO_STALE_MS = 60000;   // 次數資料超過這個時間就重問（與打開副本視窗時相同的查詢）
+  const RAID_ASK_GAP_MS = 10000;
+  const RAID_OFF_GRACE_MS = 30000;    // 剛連線時開放狀態還沒送到，先等一下再判定沒開放
+  const RAID_BUSY_REASONS = ['rdBusy', 'rdTower', 'rdNoChar']; // 暫時性原因，不算打完
+  const RAID_NAMES = { r1: '獸人的記憶', r2: '章魚洞穴', r3: '恐怖玩具工廠', r4: '尼德霍格之巢', r5: '驚駭森靈之巢', r6: '舊格拉斯特海姆', r7: '死者之國', r8: '封印神殿' };
+  let raidAskedAt = 0, raidOffSince = 0, raidCheckedAt = 0, raidBlockShown = '';
+
+  const isRaidMode = () => IS_HANS_SERVER && Boolean(config.autoRaidQuickJoin || config.targetChapter === RAID_CHAPTER);
+
+  // 快速加入用的難度今天還能不能打；難度由玩家在遊戲裡選，這裡不代為更換（入場費不同）
+  function canQuickJoinRaid(raid, difficulty) {
+    if (RAID_BUSY_REASONS.includes(raid.why)) return true;
+    if (difficulty <= 0) return Boolean(raid.ok);
+    if ((raid.dmax | 0) < difficulty) return false;
+    if (raid.hused == null && !Array.isArray(raid.hu)) return true; // 伺服器沒給次數，交給它擋
+    const isHell = difficulty >= 2;
+    const used = !isHell ? raid.dused : Array.isArray(raid.hu) ? raid.hu[difficulty - 2] : raid.hused;
+    return (used | 0) < ((isHell ? raid.hday : raid.dday) || 1);
+  }
+
+  function raidChoices(state) {
+    const all = Object.entries((state.info && state.info.raids) || {});
+    const want = (config.autoRaidName || '').trim();
+    const named = want ? all.filter(([id]) => (RAID_NAMES[id] || '').startsWith(want)) : [];
+    const difficulty = state.info && state.info.qd ? state.qdiff | 0 : 0;
+    return (named.length ? named : all).map(([id, raid]) => ({ id, ok: canQuickJoinRaid(raid, difficulty) }));
+  }
+
+  // 回傳副本目前不能打的原因；空字串代表照常打副本（含資料還沒到齊的情況）
+  function raidBlockReason() {
+    if (config.raidFallbackChapter === RAID_FALLBACK_OFF) return '';
+    const ui = window.RO_RAIDUI;
+    const state = ui && typeof ui.state === 'function' ? ui.state() : null;
+    if (!state) return '';
+    const now = Date.now();
+    if (now - raidCheckedAt > 5000) raidOffSince = 0; // 剛回到大廳，重新計時
+    raidCheckedAt = now;
+    if (now - (state.infoAt || 0) > RAID_INFO_STALE_MS && now - raidAskedAt > RAID_ASK_GAP_MS && typeof ui.ask === 'function') {
+      raidAskedAt = now;
+      ui.ask();
+    }
+    if (typeof ui.mt === 'function' && ui.mt()) return '副本維修，入口暫停';
+    if (state.g || state.pool) return '';
+    if (!state.on) {
+      if (!raidOffSince) raidOffSince = now;
+      return now - raidOffSince > RAID_OFF_GRACE_MS ? '副本目前沒有開放' : '';
+    }
+    raidOffSince = 0;
+    if (state.closed) return '副本目前沒有開放';
+    const choices = raidChoices(state);
+    return choices.length && !choices.some(c => c.ok) ? '副本今天的次數已用完或條件不符' : '';
+  }
+
+  // 收掉副本視窗與配對；畫面收乾淨後回傳 false，讓一般關卡流程接手
+  function leaveRaidForStages(reason) {
+    if (raidBlockShown !== reason) {
+      raidBlockShown = reason;
+      showToast(`⚔️ ${reason}，先回一般關卡掛機`, 4000);
+    }
+    const npc = window.RO_RAIDNPC;
+    if (!npc || typeof npc.isOpen !== 'function' || !npc.isOpen()) return false;
+    const unqueue = document.getElementById('rg-unq');
+    if (unqueue) unqueue.click();
+    npc.close();
+    updateStatus(`⚔️ ${reason}，先回一般關卡掛機...`);
+    return true;
+  }
+
+  // 這一場要選的章節；0 代表維持遊戲目前的分頁
+  function stageChapterToPlay() {
+    if (!isRaidMode()) return config.targetChapter || 0;
+    const tabs = [...document.querySelectorAll('#ch-tabs button[data-chtab]')]
+      .filter(b => Number(b.dataset.chtab) !== RAID_CHAPTER && !b.disabled && !b.textContent.includes('🔒'))
+      .map(b => Number(b.dataset.chtab));
+    const stage = STAGES_CONFIG.find(s => s.id === config.targetStage);
+    const wanted = [config.targetChapter, config.raidFallbackChapter, stage && stage.chapter]
+      .find(ch => ch > 0 && ch !== RAID_CHAPTER);
+    if (tabs.includes(wanted)) return wanted;
+    const active = document.querySelector('#ch-tabs button[data-chtab].primary');
+    const onRaidTab = active && Number(active.dataset.chtab) === RAID_CHAPTER;
+    return (wanted || onRaidTab) && tabs.length ? Math.max(...tabs) : 0;
+  }
+  // ==== 副本不能打時改打一般關卡 結束 ====
+
   function raidQuickJoinTick() {
-    if (!IS_HANS_SERVER || !config.enabled || !(config.autoRaidQuickJoin || config.targetChapter === 99)) return false;
+    if (!config.enabled || !isRaidMode()) return false;
     if (!document.body.classList.contains('in-lobby')) return false;
+    const blockReason = raidBlockReason();
+    if (blockReason) return leaveRaidForStages(blockReason);
+    raidBlockShown = '';
     const visibleBtn = (pred) => [...document.querySelectorAll('button')].find(b => {
       if (b.closest('#ro-helper-panel') || b.disabled || b.classList.contains('hidden')) return false;
       const r = b.getBoundingClientRect();
@@ -5080,6 +5171,14 @@
     if (readyBtn) return clickThrottled(readyBtn, '⚔️ 副本團本：已加入團，點擊準備好了...');
     const cancelMatchBtn = visibleBtn(t => t.includes('取消配對'));
     if (cancelMatchBtn) { raidAnyFilterDone = false; updateStatus('⚔️ 副本團本：配對中，等待適合的團...'); return true; }
+    // 目前選的副本打完了，但還有別的可以打：換成可以打的那一個
+    const raidState = window.RO_RAIDUI && typeof window.RO_RAIDUI.state === 'function' ? window.RO_RAIDUI.state() : null;
+    const choices = raidState ? raidChoices(raidState) : [];
+    const nextRaid = choices.some(c => c.id === raidState.sel && c.ok) ? null : choices.find(c => c.ok);
+    const nextCard = nextRaid && !raidState.g && document.querySelector(`#rs-list [data-rid="${nextRaid.id}"]`);
+    if (nextCard && nextCard.getBoundingClientRect().width > 0) {
+      return clickThrottled(nextCard, '⚔️ 副本團本：這個副本已打完，換下一個...');
+    }
     const quickBtn = visibleBtn(t => t.includes('快速加入'));
     if (quickBtn) {
       const want = (config.autoRaidName || '').trim();
@@ -5226,8 +5325,8 @@
 
     // 2. 關卡清單視窗 (Stages Window)
     if (state === 'STAGES_WINDOW') {
-      // 副本模式：遠征視窗由副本配對流程接管，一般關卡流程絕不點關卡/啟程
-      if (IS_HANS_SERVER && (config.autoRaidQuickJoin || config.targetChapter === 99)) return;
+      // 副本模式：遠征視窗由副本配對流程接管；只有副本不能打時才走一般關卡
+      if (isRaidMode() && !raidBlockReason()) return;
       if (config.partyEnabled || config.autoReParty) {
         const partyStatus = checkPartyReadiness();
         if (partyStatus.inParty && partyStatus.isLeader && !partyStatus.ready) {
@@ -5247,8 +5346,9 @@
       // 台版 HANS 專屬：章節分頁 (#ch-tabs) 與 周目分頁 (#lap-tabs) 自動選取
       if (IS_HANS_SERVER) {
         // A. 章節切換
-        if (config.targetChapter && config.targetChapter > 0) {
-          const chTab = document.querySelector(`#ch-tabs button[data-chtab="${config.targetChapter}"]`);
+        const chapterToPlay = stageChapterToPlay();
+        if (chapterToPlay > 0) {
+          const chTab = document.querySelector(`#ch-tabs button[data-chtab="${chapterToPlay}"]`);
           if (chTab && !chTab.classList.contains('primary') && !chTab.classList.contains('active')) {
             if (!chTab.disabled && !chTab.textContent.includes('🔒')) {
               updateStatus(`📖 [台版] 切換至指定章節 [${chTab.textContent.trim()}]...`);
@@ -5309,7 +5409,9 @@
       // 檢查是否需要指定特定關卡 (非燈籠節且非 auto)
       if (!isFestivalTarget && config.targetStage && config.targetStage !== 'auto') {
         const targetCfg = STAGES_CONFIG.find(s => s.id === config.targetStage);
-        if (targetCfg && targetCfg.index >= 0) {
+        // 副本備援章節與指定關卡不同章時，不套用指定關卡
+        const isOtherChapter = isRaidMode() && targetCfg && targetCfg.chapter && ![0, targetCfg.chapter].includes(stageChapterToPlay());
+        if (targetCfg && targetCfg.index >= 0 && !isOtherChapter) {
           // 精準獲取卡片：優先利用原生 data-i 屬性
           let targetCard = stagesList ? stagesList.querySelector(`.stg-card[data-i="${targetCfg.index}"]`) : null;
 
@@ -12317,6 +12419,12 @@
             </label>
           </div>
           <input type="text" class="ro-h-input" id="ro-h-raid-name" value="${(config.autoRaidName||'').replace(/"/g,'&quot;')}" placeholder="副本名稱（空白=目前選取）" style="width:100%;margin-top:4px;box-sizing:border-box">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 4px;">
+            <span class="ro-h-label" title="副本維修或今天次數用完時，自動回一般關卡掛機；副本恢復後自動切回">副本不能打時</span>
+            <select class="ro-h-select" id="ro-h-raid-fallback">
+              ${[[0, '自動回一般關卡'], [1, '改打第一章'], [2, '改打第二章'], [3, '改打第三章'], [4, '改打第四章'], [5, '改打第五章'], [-1, '留在大廳等']].map(([v, text]) => `<option value="${v}" ${(config.raidFallbackChapter || 0) === v ? 'selected' : ''}>${text}</option>`).join('')}
+            </select>
+          </div>
         </div>
 
                 <!-- 👥 組隊功能 (求穩整合版) -->
@@ -12837,6 +12945,8 @@
     restartCb.onchange = () => { config.autoRestart = restartCb.checked; saveConfig(); };
     const raidQuickCb = document.getElementById('ro-h-raid-quick');
     if (raidQuickCb) raidQuickCb.onchange = () => { config.autoRaidQuickJoin = raidQuickCb.checked; saveConfig(); };
+    const raidFallbackSel = document.getElementById('ro-h-raid-fallback');
+    if (raidFallbackSel) raidFallbackSel.onchange = () => { config.raidFallbackChapter = parseInt(raidFallbackSel.value, 10) || 0; saveConfig(); };
     const raidNameInput = document.getElementById('ro-h-raid-name');
     if (raidNameInput) raidNameInput.oninput = () => { config.autoRaidName = raidNameInput.value.trim(); saveConfig(); };
 
