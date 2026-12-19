@@ -216,4 +216,33 @@ for (const stale of [false, true]) {
   assert.match(statuses.at(-1), /肉塊/);
 }
 
+// 10. 「下一區」要真的走到位置，不能在附近就停
+{
+  const game = makeGame({ x: 5, y: 5 });
+  window.__RDF.arrow = { x: center(60), y: center(20), zone: 1 };
+  run(game, 60);
+  assert.ok(distance(game.player, window.__RDF.arrow) <= 64, 'must walk all the way to the next-zone spot');
+}
+
+// 11. 一直沒有靠近目標時要脫困；正常前進、或剛換到更遠的目標時不可誤判
+{
+  const game = makeGame({ x: 5, y: 5 });
+  addTarget(game, 'boss', 'boss', 70, 10);
+  let cleared = 0;
+  game.keys = { clear() { cleared++; } };
+  statuses.length = 0;
+  for (let t = 0; t < 5000; t += 320) { now += 320; api.updateBattleMovement('地圖'); } // 角色完全沒動
+  assert.ok(statuses.some(s => /卡住/.test(s)), 'must detect being stuck');
+  assert.ok(cleared > 0, 'must drop leftover keys');
+  assert.ok(game.movePath && game.movePath.length > 0, 'must still have a route');
+
+  const moving = makeGame({ x: 5, y: 5 });
+  window.__RDF.arrow = { x: center(12), y: center(5), zone: 1 };
+  statuses.length = 0;
+  run(moving, 2);
+  window.__RDF.arrow = { x: center(70), y: center(20), zone: 2 };
+  run(moving, 60);
+  assert.ok(!statuses.some(s => /卡住/.test(s)), 'a farther goal is not being stuck');
+}
+
 console.log('raid-navigation: PASS');

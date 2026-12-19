@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RO Survivors 控制中心 (RO Controller)
 // @namespace    https://github.com/hijacker4163/ro-survivors-helper
-// @version      2.0.24.25
+// @version      2.0.24.26
 // @description  RO Survivors 控制中心：整合穩定組隊系統 (隊長自動邀請/隊員原地待命自動同意)、相容台版 HANS / Jerry 伺服器、全方位反作弊與反偵測金鐘罩、戰績持久化統計、智慧走位目標獵殺與多國語言支援
 // @author       Martian Rabbit
 // @homepage     https://github.com/hijacker4163/ro-survivors-helper
@@ -21,7 +21,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '2.0.24.25';
+  const SCRIPT_VERSION = '2.0.24.26';
 
   let activeBattleGameInstance = null;
   let lastBattleWon = null;
@@ -4830,7 +4830,11 @@
   // 因此這裡從玩家位置在遊戲的 32px 地形格上擴散一次（含已開啟的傳送點），再挑走得到的目標。
   const RAID_CELL = 32;
   const RAID_FAR_PX = 600;            // 路程超過此值改用趕路模式，以內交給原本的繞王走位
-  const RAID_ARROW_REACHED_PX = 160;  // 與遊戲「下一區」箭頭的消失距離一致
+  const RAID_ARROW_REACHED_PX = 48;   // 要真的走到「下一區」位置；太早停會卡在兩區之間的門口
+  const RAID_STUCK_MS = 4000;         // 趕路時這麼久沒有靠近目標就算卡住
+  const RAID_UNSTUCK_MS = 2500;       // 脫困動作維持多久
+  const RAID_PROGRESS_PX = 48;
+  const RAID_NEW_TRIP_PX = 640;       // 路程突然變這麼多＝目標換了或被傳送，重新計算進度
   const RAID_SNAP_CELLS = 8;
   const RAID_DODGE_MARGIN = 35;
   const RAID_DIRS = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];
@@ -4838,6 +4842,7 @@
   let raidDoneArrow = null; // 記物件本身：下一場同一道門會是新物件
   let raidLockedTargetId = null;
   let raidFloodBuffer = null;
+  let raidProgress = null; // { game, kind, id, best, length, at, seen, tries, until, spot }：目前目標的趕路進度
 
   // 只有副本進行中才回傳資料；一般關卡與世界王一律為 null
   function getRaidContext(game) {
@@ -4969,7 +4974,7 @@
     return -1;
   }
 
-  // 依序：致命機制的安全圈 → 剛開門的下一區 → 王 → 精英／中王／物件 → 守點圈
+  // 依序：致命機制的安全圈 → 走得到的王 → 剛開門的下一區 → 精英／中王／物件 → 守點圈
   function pickRaidGoal(raid, player, flood) {
     const reach = (kind, spot, extra) => {
       const cell = raidReachCell(flood, spot.x, spot.y);
@@ -4980,6 +4985,13 @@
     const safe = nearest(raidSafeSpots(raid).map(s => reach('safe', s, { r: s.r, label: '安全圈' })));
     if (safe) return safe;
 
+    const targets = [...raid.T.values()]
+      .filter(t => t.alive && t.e && !t.e.dead)
+      .map(t => reach('target', t.e, { id: t.info.id, boss: t.info.kind === 'boss', enemy: t.e, label: t.info.name || '目標' }))
+      .filter(Boolean);
+    const boss = targets.find(t => t.boss);
+    if (boss) return boss; // 走得到王就直接去，不必先到「下一區」位置
+
     const arrow = raid.arrow;
     if (arrow) {
       const goal = arrow !== raidDoneArrow && reach('next', arrow, { label: '下一區' });
@@ -4989,11 +5001,7 @@
       else if (goal) return goal;
     }
 
-    const targets = [...raid.T.values()]
-      .filter(t => t.alive && t.e && !t.e.dead)
-      .map(t => reach('target', t.e, { id: t.info.id, boss: t.info.kind === 'boss', enemy: t.e, label: t.info.name || '目標' }))
-      .filter(Boolean);
-    const target = targets.find(t => t.boss) || targets.find(t => t.id === raidLockedTargetId) || nearest(targets);
+    const target = targets.find(t => t.id === raidLockedTargetId) || nearest(targets);
     raidLockedTargetId = target ? target.id : null;
     if (target) return target;
 
@@ -5012,14 +5020,51 @@
     return true;
   }
 
-  // 由終點回推路徑，只取到第一個傳送點為止（傳送後會重新規劃），再拉直成轉折點
-  function raidPathPoints(walk, flood, goalCell, player) {
+  // 趕路時一直沒有靠近目標就回傳脫困路線；沒卡住回傳 null
+  // 第一次改成逐格走（不抄近路、不擦牆角），再不行就先退到附近空地再出發
+  function raidUnstuckPath(game, goal, flood, cells) {
+    const now = performance.now(), player = game.player;
+    const isSameTrip = raidProgress && raidProgress.game === game && raidProgress.kind === goal.kind && raidProgress.id === goal.id
+      && now - raidProgress.seen < 2000 && Math.abs(goal.length - raidProgress.length) < RAID_NEW_TRIP_PX;
+    if (!isSameTrip || goal.length < raidProgress.best - RAID_PROGRESS_PX) {
+      raidProgress = { game, kind: goal.kind, id: goal.id, best: goal.length, length: goal.length, at: now, seen: now, tries: 0, until: 0, spot: null };
+      return null;
+    }
+    raidProgress = { ...raidProgress, seen: now, length: goal.length };
+    if (now >= raidProgress.until) {
+      if (now - raidProgress.at < RAID_STUCK_MS) return null;
+      const tries = raidProgress.tries + 1;
+      // 以目前位置重新計算進度：目標會移動，舊的最短路程不一定還做得到
+      raidProgress = { ...raidProgress, tries, best: goal.length, at: now + RAID_UNSTUCK_MS, until: now + RAID_UNSTUCK_MS, spot: tries % 2 ? null : raidDetourSpot(game.walk, flood, player, tries) };
+      if (game.keys && typeof game.keys.clear === 'function') game.keys.clear(); // 按鍵殘留會蓋掉自動走位
+      console.warn(`[RO Controller] 副本卡住第 ${tries} 次，位置 (${Math.floor(player.x / RAID_CELL)}, ${Math.floor(player.y / RAID_CELL)})，目標 ${goal.label}，路程 ${Math.round(goal.length)}px`);
+    }
+    return raidProgress.spot ? [raidProgress.spot] : cells;
+  }
+
+  // 附近走得到、直線可達的空地；每次換一個方向
+  function raidDetourSpot(walk, flood, player, tries) {
+    for (let i = 0; i < 8; i++) for (const dist of [160, 96, 48]) {
+      const a = (tries * 3 + i) * Math.PI / 4;
+      const spot = { x: player.x + Math.cos(a) * dist, y: player.y + Math.sin(a) * dist };
+      const cell = walk.cellOf(spot.x, spot.y);
+      if (cell >= 0 && flood.prev[cell] >= 0 && raidLineClear(walk, player, spot)) return spot;
+    }
+    return null;
+  }
+
+  // 由終點回推路徑，只取到第一個傳送點為止（傳送後會重新規劃）
+  function raidPathCells(walk, flood, goalCell) {
     const cells = [];
     for (let c = goalCell; c !== flood.start; c = flood.prev[c]) cells.push(c);
     cells.reverse();
     const warpAt = walk.warpCells ? cells.findIndex(c => walk.warpCells[c]) : -1;
-    const leg = (warpAt < 0 ? cells : cells.slice(0, warpAt + 1))
+    return (warpAt < 0 ? cells : cells.slice(0, warpAt + 1))
       .map(c => ({ x: raidCellCenter(c % flood.w), y: raidCellCenter(Math.floor(c / flood.w)) }));
+  }
+
+  // 把逐格路線拉直成轉折點
+  function raidPathPoints(walk, leg, player) {
     const points = [];
     let from = { x: player.x, y: player.y };
     for (let i = 0; i < leg.length; i++) {
@@ -8933,8 +8978,16 @@
     const standing = goal.r && Math.hypot(goal.x - player.x, goal.y - player.y) < goal.r * 0.5;
     if (goal.kind === 'target' && goal.length <= RAID_FAR_PX && raidLineClear(game.walk, player, goal)) return false;
 
-    const points = standing ? [{ x: goal.x, y: goal.y }] : raidPathPoints(game.walk, flood, goal.cell, player);
+    const cells = raidPathCells(game.walk, flood, goal.cell);
     const inDanger = raidTelegraphPenalty(shapes, player.x, player.y) > 0;
+    const unstuck = standing ? null : raidUnstuckPath(game, goal, flood, cells);
+    if (unstuck && !inDanger) {
+      if (game.touchMove) game.touchMove = { x: 0, y: 0 };
+      game.movePath = unstuck.length ? unstuck.slice() : null;
+      updateStatus(`${mapLabel} 🔧 卡住了，脫困中，續往 [${goal.label}] (路程 ${Math.round(goal.length)}px)`);
+      return true;
+    }
+    const points = standing ? [{ x: goal.x, y: goal.y }] : raidPathPoints(game.walk, cells, player);
     // 安全圈是即死機制，直接衝進去；已站定時只在腳下有危險才移動
     const step = goal.kind === 'safe'
       ? (standing ? [] : points)
