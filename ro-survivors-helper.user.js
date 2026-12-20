@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RO Survivors 控制中心 (RO Controller)
 // @namespace    https://github.com/hijacker4163/ro-survivors-helper
-// @version      2.0.24.39
+// @version      2.0.24.40
 // @description  RO Survivors 控制中心：整合穩定組隊系統 (隊長自動邀請/隊員原地待命自動同意)、相容台版 HANS / Jerry 伺服器、全方位反作弊與反偵測金鐘罩、戰績持久化統計、智慧走位目標獵殺與多國語言支援
 // @author       Martian Rabbit
 // @homepage     https://github.com/hijacker4163/ro-survivors-helper
@@ -21,7 +21,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '2.0.24.39';
+  const SCRIPT_VERSION = '2.0.24.40';
 
   let activeBattleGameInstance = null;
   let lastBattleWon = null;
@@ -4859,6 +4859,7 @@
   const RAID_DODGE_MARGIN = 35;
   const RAID_DIRS = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];
   let raidTelegraphs = [];
+  let raidPassedArrow = null; // 已經走到、而且王也出來了的門口（記物件本身：下一場同一道門會是新物件）
   let raidLockedTargetId = null;
   let raidFloodBuffer = null;
   let raidProgress = null; // { game, kind, id, best, length, at, seen, tries, until, spot }：目前目標的趕路進度
@@ -4896,6 +4897,28 @@
       x: raidCellCenter(cx), y: raidCellCenter(cy), r: hold.r * RAID_CELL,
       done: (hold.each ? (hold.accs || [])[i] : hold.acc) >= hold.secs
     }));
+  }
+
+  // 門開之前遊戲不會給「下一區」位置；先用各副本地圖算好每一區門前的等待格
+  // 鍵＝地圖寬x高x傳送點數（八張都不同），值＝第 1、2…區的等待格
+  const RAID_DOOR_WAIT_CELLS = {
+    '300x360x6': [[234, 265], [119, 208], [101, 179]], // 獸人的記憶
+    '280x300x0': [[120, 114], [129, 160]], // 章魚洞穴
+    '260x260x8': [[119, 179], [179, 140], [164, 51]], // 恐怖玩具工廠
+    '400x400x2': [[292, 341], [241, 284], [200, 218]], // 尼德霍格之巢
+    '400x400x6': [[258, 228], [156, 262], [103, 161]], // 驚駭森靈之巢
+    '300x300x6': [[48, 115], [47, 131], [148, 163]], // 舊格拉斯特海姆
+    '400x300x0': [[242, 185], [171, 101], [228, 34]], // 死者之國
+    '300x240x0': [[215, 146], [190, 199], [88, 124], [154, 65]], // 封印神殿
+  };
+
+  // 這一區的門還沒開：回傳門前的等待位置；門已開、王房或不認得的地圖回傳 null
+  function raidClosedDoorSpot(raid, walk) {
+    const zone = raid.zone | 0;
+    if ((raid.zi && raid.zi.boss) || (raid.doors && raid.doors.has(zone))) return null;
+    const cells = RAID_DOOR_WAIT_CELLS[`${walk.w}x${walk.h}x${(walk.warpFrom || []).length}`];
+    const cell = cells && cells[zone];
+    return cell ? { x: raidCellCenter(cell[0]), y: raidCellCenter(cell[1]) } : null;
   }
 
   function raidSafeSpots(raid) {
@@ -4993,7 +5016,7 @@
     return -1;
   }
 
-  // 依序：致命機制的安全圈 → 下一區門口 → 王／精英／中王／物件 → 守點圈（門在王前面，每個門開之前先去門口等）
+  // 依序：致命機制的安全圈 → 下一區門口 → 王／精英／中王／物件 → 守點圈 → 還沒開的門口（門在王前面，每個門開之前先去門口等）
   function pickRaidGoal(raid, player, flood) {
     const reach = (kind, spot, extra) => {
       const cell = raidReachCell(flood, spot.x, spot.y);
@@ -5009,7 +5032,7 @@
       .map(t => reach('target', t.e, { id: t.info.id, boss: t.info.kind === 'boss', enemy: t.e, label: t.info.name || '目標' }))
       .filter(Boolean);
     const arrow = raid.arrow;
-    if (arrow) {
+    if (arrow && arrow !== raidPassedArrow) {
       // 王出沒出都先走去下一區門口等（門排在王／精英／物件之前）：真的走到位置（48px 內）才算抵達，
       // 抵達後站定等王／開門，不放掉目標被一般走位拉走；門未開走不到時，
       // 去離門最近、走得到的格子等，不要在 160px 外就當抵達停住。
@@ -5027,7 +5050,10 @@
           length: flood.cost[best], label: '下一區門口', r: RAID_ARROW_REACHED_PX * 2
         };
       }
-      if (goal) return goal;
+      // 章魚洞穴的王房就是中庭，遊戲不會清掉門口記號：到了門口而且王出來了，就改去打王
+      const hasArrived = goal && goal.length <= RAID_ARROW_REACHED_PX * 2;
+      if (hasArrived && targets.some(t => t.boss)) raidPassedArrow = arrow;
+      else if (goal) return goal;
     }
 
 
@@ -5038,7 +5064,12 @@
     raidLockedTargetId = target ? target.id : null;
     if (target) return target;
 
-    return nearest(raidHoldSpots(raid).filter(s => !s.done).map(s => reach('hold', s, { r: s.r, label: '守點圈' })));
+    const hold = nearest(raidHoldSpots(raid).filter(s => !s.done).map(s => reach('hold', s, { r: s.r, label: '守點圈' })));
+    if (hold) return hold;
+
+    // 只剩小怪要清（小怪會自己圍過來）：先到門口邊打邊等開門
+    const door = raidClosedDoorSpot(raid, raid.game.walk);
+    return door && reach('door', door, { label: '門口（等開門）', r: RAID_ARROW_REACHED_PX * 2 });
   }
 
   // 直線可走，且中途不會誤踩傳送點

@@ -225,6 +225,40 @@ for (const stale of [false, true]) {
   assert.ok(distance(game.player, window.__RDF.arrow) <= 64, 'must walk all the way to the next-zone spot');
 }
 
+// 10b. 門口記號一直沒消失：到門口後等王，王出來就去打，不會來回跑
+{
+  const game = makeGame({ x: 5, y: 5 });
+  window.__RDF.arrow = { x: center(60), y: center(20), zone: 1 };
+  run(game, 60);
+  const waiting = { ...game.player };
+  run(game, 20);
+  assert.ok(distance(game.player, waiting) < 64, 'must wait at the door');
+  const boss = addTarget(game, 'boss', 'boss', 70, 35);
+  run(game, 15);
+  assert.ok(distance(game.player, boss) < 400, 'must fight the boss once it is out');
+}
+
+// 10c. 門還沒開：先打目標、守點，只剩小怪時就到門口等
+{
+  const cells = /'300x360x6': (\[\[.*?\]\])/.exec(source);
+  assert.ok(cells, 'door table');
+  const w = 300, h = 360, mask = new Uint8Array(w * h);
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) mask[y * w + x] = 1;
+  const [first] = JSON.parse(cells[1]);
+  const door = { x: center(first[0]), y: center(first[1]) };
+  const game = makeGame({ x: first[0] - 30, y: first[1] });
+  game.walk = new Walk(w, h, mask);
+  game.walk.setWarps([1, 2, 3, 4, 5, 6].map(i => ({ name: String(i), from: [i * 4, 4], to: [i * 4, 10] })));
+  window.__RDF.doors = new Set();
+  const elite = addTarget(game, 'elite', 'elite', first[0] - 30, first[1] + 30);
+  run(game, 15);
+  assert.ok(distance(game.player, elite) < 400, 'targets come first');
+  window.__RDF.T.get('elite').alive = false;
+  game.enemies.length = 0;
+  run(game, 40);
+  assert.ok(distance(game.player, door) <= 64, 'must wait at the closed door');
+}
+
 // 11. 一直沒有靠近目標時要脫困；正常前進、或剛換到更遠的目標時不可誤判
 {
   const game = makeGame({ x: 5, y: 5 });
