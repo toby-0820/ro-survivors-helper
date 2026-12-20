@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RO Survivors 控制中心 (RO Controller)
 // @namespace    https://github.com/hijacker4163/ro-survivors-helper
-// @version      2.0.24.38
+// @version      2.0.24.39
 // @description  RO Survivors 控制中心：整合穩定組隊系統 (隊長自動邀請/隊員原地待命自動同意)、相容台版 HANS / Jerry 伺服器、全方位反作弊與反偵測金鐘罩、戰績持久化統計、智慧走位目標獵殺與多國語言支援
 // @author       Martian Rabbit
 // @homepage     https://github.com/hijacker4163/ro-survivors-helper
@@ -21,7 +21,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '2.0.24.38';
+  const SCRIPT_VERSION = '2.0.24.39';
 
   let activeBattleGameInstance = null;
   let lastBattleWon = null;
@@ -5189,7 +5189,7 @@
   // ---- 自動選難度：從已解鎖的最高難度打起，次數用完再往下，直到普通也打滿 ----
   const RAID_MAX_DIFFICULTY = 5;
   const RAID_DIFFICULTY_NAMES = ['普通', '惡夢', '地獄Ⅰ', '地獄Ⅱ', '地獄Ⅲ', '地獄Ⅳ'];
-  const RAID_MAX_JOIN_TRIES = 4;            // 連按這麼多次都排不進去（戰力或點數不夠等）就先跳過
+  const RAID_MAX_JOIN_TRIES = 2;            // 連按這麼多次都排不進去（戰力或點數不夠等）就先跳過
   const RAID_FAIL_SKIP_MS = 30 * 60000;
   const RAID_SLOW_MS = 10 * 60000;          // 同一個難度排這麼久沒人，就換還沒打完的難度排
   const RAID_SLOW_SKIP_MS = 60 * 60000;     // 沒人排的難度隔這麼久再試，留時間給其他難度
@@ -5310,9 +5310,26 @@
     return true;
   }
 
+  // ---- 防呆：不管什麼原因，在大廳排不進副本太久就先去刷關，之後再回來試 ----
+  const RAID_IDLE_LIMIT_MS = 3 * 60000;
+  const RAID_IDLE_PAUSE_MS = 15 * 60000;
+  let raidIdleSince = 0, raidIdleSeenAt = 0, raidPauseUntil = 0;
+
+  function watchRaidIdle() {
+    const now = Date.now(), state = raidUiState();
+    const isProgressing = Boolean(state && (state.pool || state.g)) || isInRaid() || now < raidPauseUntil;
+    const isNewVisit = now - raidIdleSeenAt > 10000; // 剛打完別的回到大廳，重新計時
+    raidIdleSeenAt = now;
+    if (isProgressing || isNewVisit || !raidIdleSince) { raidIdleSince = now; return; }
+    if (now - raidIdleSince < RAID_IDLE_LIMIT_MS) return;
+    raidPauseUntil = now + RAID_IDLE_PAUSE_MS;
+    raidIdleSince = 0;
+  }
+
   // 回傳副本目前不能打的原因；空字串代表照常打副本（含資料還沒到齊的情況）
   function raidBlockReason() {
     if (config.raidFallbackChapter === RAID_FALLBACK_OFF) return '';
+    if (Date.now() < raidPauseUntil) return '副本排了 3 分鐘都排不進去，15 分鐘後再試';
     const ui = window.RO_RAIDUI;
     const state = ui && typeof ui.state === 'function' ? ui.state() : null;
     if (!state) return '';
@@ -5467,6 +5484,7 @@
   function raidQuickJoinTick() {
     if (!config.enabled || !isRaidMode()) return false;
     if (!document.body.classList.contains('in-lobby')) return false;
+    watchRaidIdle();
     const blockReason = raidBlockReason();
     if (blockReason) return leaveRaidForStages(blockReason);
     raidBlockShown = '';

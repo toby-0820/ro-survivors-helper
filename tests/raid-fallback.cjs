@@ -174,8 +174,8 @@ const pool = { rids: ['r1'] };
   u.raidQuickJoinTick();
   assert.equal(u.state.qdiff, 1);
   assert.deepEqual(u.env.clicks, []);
-  for (let i = 0; i < 5; i++) { u.env.now += 3000; u.raidQuickJoinTick(); }
-  assert.equal(u.env.clicks.filter(c => c === 'rg-quick').length, 4);
+  for (let i = 0; i < 3; i++) { u.env.now += 3000; u.raidQuickJoinTick(); }
+  assert.equal(u.env.clicks.filter(c => c === 'rg-quick').length, 2);
   assert.deepEqual(u.raidChoices(u.state).map(c => c.ok), [false, true]);
   u.env.now += 3000; u.raidQuickJoinTick();
   assert.equal(u.env.clicks.at(-1), 'r2');
@@ -215,6 +215,40 @@ const pool = { rids: ['r1'] };
   for (let i = 0; i < 6; i++) u.tick();
   assert.equal(u.state.qdiff, 2);
   assert.ok(u.env.clicks.includes('rg-quick'));
+}
+
+// 整晚卡住的情況：伺服器沒給次數、惡夢其實打完了，怎麼按都排不進去
+{
+  const noCounts = { ...done, dmax: 1 };
+  const t = setup({ windowOpen: true, config: { raidClimbDifficulty: true }, state: { qdiff: 1, info: { qd: true, raids: { r1: noCounts, r2: noCounts } } } });
+  const shop = t.window.document.getElementById('raidshop');
+  shop.insertAdjacentHTML('beforeend', '<button id="any">⚡ 我能打的都可以</button><button id="rg-quick">⚡ 快速加入</button>');
+  shop.querySelectorAll('[data-rid]').forEach(b => { b.onclick = () => { t.state.sel = b.dataset.rid; }; });
+  for (let i = 0; i < 20; i++) { t.env.now += 3000; t.raidQuickJoinTick(); }
+  assert.match(t.raidBlockReason(), /用完/, 'every refused raid is skipped within a minute');
+  assert.equal(t.env.closed, 1);
+  assert.equal(t.raidQuickJoinTick(), false, 'stages take over');
+}
+
+// 防呆：任何原因卡在大廳 3 分鐘就去刷關，15 分鐘後再回來試；有在配對就不算卡住
+for (const broken of [{}, { info: null }]) {
+  const t = setup({ windowOpen: true, state: broken });
+  const run = seconds => { for (let i = 0; i < seconds; i++) { t.env.now += 1000; t.raidQuickJoinTick(); } };
+  run(170);
+  assert.equal(t.raidBlockReason(), '');
+  run(20);
+  assert.match(t.raidBlockReason(), /排不進去/);
+  assert.equal(t.env.closed, 1);
+  t.env.now += 15 * 60000; t.state.infoAt = t.env.now;
+  assert.equal(t.raidBlockReason(), '', 'raids are tried again');
+  t.state.pool = { rids: ['r1'], diff: 0 };
+  run(400);
+  assert.equal(t.raidBlockReason(), '');
+}
+{
+  const t = setup({ windowOpen: true, config: { raidFallbackChapter: -1 } });
+  for (let i = 0; i < 400; i++) { t.env.now += 1000; t.raidQuickJoinTick(); }
+  assert.equal(t.raidBlockReason(), '', 'the player chose to stay in the lobby');
 }
 
 // 排 10 分鐘沒人就換難度；沒有別的可打時繼續排
