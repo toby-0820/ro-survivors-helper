@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RO Survivors 控制中心 (RO Controller)
 // @namespace    https://github.com/hijacker4163/ro-survivors-helper
-// @version      2.0.24.45
+// @version      2.0.24.46
 // @description  RO Survivors 控制中心：整合穩定組隊系統 (隊長自動邀請/隊員原地待命自動同意)、相容台版 HANS / Jerry 伺服器、全方位反作弊與反偵測金鐘罩、戰績持久化統計、智慧走位目標獵殺與多國語言支援
 // @author       Martian Rabbit
 // @homepage     https://github.com/hijacker4163/ro-survivors-helper
@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '2.0.24.45';
+  const SCRIPT_VERSION = '2.0.24.46';
 
   let activeBattleGameInstance = null;
   let lastBattleWon = null;
@@ -5243,15 +5243,19 @@
   // ---- 自動選難度：從已解鎖的最高難度打起，次數用完再往下，直到普通也打滿 ----
   const RAID_MAX_DIFFICULTY = 5;
   const RAID_DIFFICULTY_NAMES = ['普通', '惡夢', '地獄Ⅰ', '地獄Ⅱ', '地獄Ⅲ', '地獄Ⅳ'];
-  const RAID_TRY_MS = 2 * 60000;          // 每個難度先排這麼久，沒人就換下一個難度
+  const RAID_SWEEP_MS = 20000;            // 先快速掃一輪：每個難度只排這麼久，有現成的團就直接進
+  const RAID_TRY_MS = 2 * 60000;          // 掃完都沒團，再從最難的開始每個難度排這麼久
   const RAID_TRIED_MS = 30 * 60000;       // 每個難度都排過一輪後，隔這麼久才重新整輪排
   const RAID_MAX_JOIN_TRIES = 3;          // 連按這麼多次都排不進去（戰力或點數不夠等）就先換難度
   const RAID_JOIN_FAIL_MS = 10 * 60000;
+  const raidSweptAt = new Map();          // 難度 → 上次掃過的時間
   const raidTriedAt = new Map();          // 難度 → 上次排到沒人的時間
   const raidFailedUntil = new Map();      // 難度 → 排不進去，這個時間前先跳過
   let raidJoinTries = { difficulty: -1, count: 0 };
 
-  const isRaidDifficultyTried = d => raidTriedAt.has(d) && Date.now() - raidTriedAt.get(d) < RAID_TRIED_MS;
+  const isRecentRaidMark = (marks, d) => marks.has(d) && Date.now() - marks.get(d) < RAID_TRIED_MS;
+  const isRaidDifficultyTried = d => isRecentRaidMark(raidTriedAt, d);
+  const isRaidDifficultyUnswept = d => !isRaidDifficultyTried(d) && !isRecentRaidMark(raidSweptAt, d);
   const isRaidDifficultyFailed = d => (raidFailedUntil.get(d) || 0) > Date.now();
 
   // 記錄按了卻排不進去的次數，太多次就先跳過這個難度，去排下一個
@@ -5279,14 +5283,14 @@
     return all.filter(d => raidChoicesAt(state, d).some(c => c.ok));
   }
 
-  // 這次要排的難度：還沒排過的最高難度；全部排過一輪就挑最久沒排的
+  // 這次要排的難度：先掃還沒掃過的最高難度，再慢慢排還沒排過的最高難度；全部排過就挑最久沒排的
   function raidDifficultyToPlay(state) {
     if (!(state.info && state.info.qd)) return 0;
     if (!config.raidClimbDifficulty) return state.qdiff | 0;
     const open = openRaidDifficulties(state);
     if (!open.length) return 0;
-    const untried = open.find(d => !isRaidDifficultyTried(d));
-    if (untried !== undefined) return untried;
+    const next = open.find(isRaidDifficultyUnswept) ?? open.find(d => !isRaidDifficultyTried(d));
+    if (next !== undefined) return next;
     return open.reduce((a, b) => (raidTriedAt.get(b) < raidTriedAt.get(a) ? b : a));
   }
 
@@ -5296,15 +5300,17 @@
     return openRaidDifficulties(state).filter(d => d !== (state.pool.diff | 0));
   }
 
-  // 排 2 分鐘沒人：還有沒排過的難度就換過去；已經去刷過一場關卡回來，也換一個難度排
+  // 掃 20 秒或排 2 分鐘沒人：還有沒排過的難度就換過去；已經去刷過一場關卡回來，也換一個難度排
   function rotateSlowRaidQueue() {
     const state = raidUiState();
-    if (!state || state.g || !state.pool || !raidQueuedAt || Date.now() - raidQueuedAt < RAID_TRY_MS) return false;
-    const others = otherRaidDifficulties(state), queued = state.pool.diff | 0;
+    if (!state || state.g || !state.pool || !raidQueuedAt) return false;
+    const queued = state.pool.diff | 0, isSweeping = isRaidDifficultyUnswept(queued);
+    if (Date.now() - raidQueuedAt < (isSweeping ? RAID_SWEEP_MS : RAID_TRY_MS)) return false;
+    const others = otherRaidDifficulties(state);
     if (!others.length || !(hasFarmedInQueue || others.some(d => !isRaidDifficultyTried(d)))) return false;
     const cancel = document.getElementById('rg-chip-x') || document.getElementById('rg-unq');
     if (!cancel) return false;
-    raidTriedAt.set(queued, Date.now());
+    (isSweeping ? raidSweptAt : raidTriedAt).set(queued, Date.now());
     raidQueuedAt = 0;
     hasFarmedInQueue = false;
     raidAnyFilterDone = false;
@@ -5417,7 +5423,7 @@
   let raidRunActive = false, raidLobbySince = 0;
   function raidLifecycleBlocked() {
     if (isInRaid()) {
-      if (!raidRunActive) { raidTriedAt.clear(); raidFailedUntil.clear(); } // 打完可能解鎖新難度，從最難的重新排
+      if (!raidRunActive) { raidSweptAt.clear(); raidTriedAt.clear(); raidFailedUntil.clear(); } // 打完可能解鎖新難度，從最難的重新排
       raidRunActive = true;
       raidLobbySince = 0;
       return true;

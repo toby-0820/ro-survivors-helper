@@ -285,8 +285,13 @@ for (const broken of [{}, { info: null }]) {
   const join = () => { const d = t.raidDifficultyToPlay(state); t.canFarmWhileQueued(); state.pool = { rids: ['r1'], diff: d }; return d; };
   const run = seconds => { for (let i = 0; i < seconds && state.pool; i++) { env.now += 1000; state.infoAt = env.now; t.raidQuickJoinTick(); } };
 
-  assert.equal(join(), 2);
-  run(110); assert.equal(env.closed, 0);
+  for (const d of [2, 1, 0]) { // 先快速掃一輪
+    assert.equal(join(), d);
+    run(15); assert.ok(state.pool);
+    run(10); assert.equal(state.pool, null, 'quick sweep');
+  }
+  assert.equal(join(), 2, 'then wait longer from the hardest');
+  run(110); assert.ok(state.pool); assert.equal(env.closed, 0);
   run(15); assert.equal(state.pool, null, 'nobody came: next difficulty');
   assert.equal(join(), 1);
   run(125); assert.equal(state.pool, null);
@@ -309,6 +314,11 @@ for (const broken of [{}, { info: null }]) {
   Object.assign(raid, { dmax: 3, hu: [1, 0, 0, 0] });
   assert.equal(t.raidDifficultyToPlay(state), 3);
   assert.equal(t.canFarmWhileQueued(), false);
+
+  // 打完一場也會重新掃一輪
+  state.pool = null; assert.equal(join(), 3);
+  run(25); assert.equal(state.pool, null);
+  assert.equal(join(), 1);
 }
 
 // 最難的排不進去（戰力不夠等）：改排下面還有次數的難度，不可跑去刷關
