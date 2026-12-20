@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RO Survivors 控制中心 (RO Controller)
 // @namespace    https://github.com/hijacker4163/ro-survivors-helper
-// @version      2.0.24.28
+// @version      2.0.24.38
 // @description  RO Survivors 控制中心：整合穩定組隊系統 (隊長自動邀請/隊員原地待命自動同意)、相容台版 HANS / Jerry 伺服器、全方位反作弊與反偵測金鐘罩、戰績持久化統計、智慧走位目標獵殺與多國語言支援
 // @author       Martian Rabbit
 // @homepage     https://github.com/hijacker4163/ro-survivors-helper
@@ -21,7 +21,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '2.0.24.28';
+  const SCRIPT_VERSION = '2.0.24.38';
 
   let activeBattleGameInstance = null;
   let lastBattleWon = null;
@@ -2011,6 +2011,7 @@
     autoCardSynthRecipes: [],
     autoSellEnabled: false,
     autoSellQualities: [],
+    autoSellKeepQualities: [],
     autoSellKeepStats: [],
     autoSellKeepNames: '',
     autoSellKeepSlotFilters: ['武器','盾牌','頭部','護甲','披肩','鞋子','飾品'],
@@ -2019,6 +2020,7 @@
     autoUpgradeMoney: 100000,
     autoUpgradeTarget: 10,
     autoPickTimeoutMin: 0,
+    autoPickDiscoveryPct: 300, // 尋寶率總和到此 % 以上變自動選卡 (0=關閉)
     autoReloginStuckMin: 0,
     autoSellKeepEnabled: true,
     autoSellProtectRefined: true,
@@ -2028,8 +2030,10 @@
     autoEnterMap: true,       // 自動進入怪獸地圖
     autoRaidQuickJoin: false, // 自動打副本團本（快速加入配對）
     autoRaidName: '',         // 指定副本名稱（空白=目前選取）
-    raidClimbDifficulty: true, // 從能打的最高難度開始，打完再往下補滿 (會花入場費)
+    raidClimbDifficulty: true, // 從能打的最難難度打起，次數用完往下一個難度
     raidFallbackChapter: 0,   // 副本不能打時改打的章節 (0: 自動, 1~5: 指定章節, -1: 不切換)
+    raidFarmStage: 'auto',    // 排副本先刷的關卡 ('auto': 跟目標關卡/自動, 其他: STAGES_CONFIG id)
+    raidFarmLap: -2,          // 排副本先刷的周目 (-2: 跟目標周目, -1: 最新解鎖, 0: 維持當前, 1~N: 指定)
     partyEnabled: false,      // 👥 組隊功能總開關 (求穩整合版)
     autoAcceptPartyCheck: false, // 🤝 組隊自動同意出發 (相容性保留)
     autoReParty: false,          // 👥 場次結束自動退隊並重新組隊 (相容性保留)
@@ -2143,6 +2147,8 @@
         merged.autoSellEnabled = merged.autoSellEnabled === true;
         merged.autoSellQualities = Array.isArray(merged.autoSellQualities)
           ? [...new Set(merged.autoSellQualities.filter(q => Number.isInteger(q) && q >= 0 && q <= 4))] : [];
+        merged.autoSellKeepQualities = Array.isArray(merged.autoSellKeepQualities)
+          ? [...new Set(merged.autoSellKeepQualities.filter(q => Number.isInteger(q) && q >= 0 && q <= 4))] : [];
         if (!Number.isInteger(merged.autoSellTier) || merged.autoSellTier < 1 || merged.autoSellTier > 11) merged.autoSellTier = 0;
 
         // 依使用者需求：每次重整網頁時，統計數據 (進圖、通關、失敗、中斷) 自動重置為 0，保持當前會話全新統計
@@ -4409,10 +4415,21 @@
     return true;
   }
 
+  // 保留判斷：等階為「Tier 以上」；保留品質未勾=不限；兩者與詞綴/名稱條件須同時符合。
+  // itemTier=0 或 itemQuality=-1 表示無法辨識，該項不擋保留（避免誤賣）。
+  function roKeepDecision(cfg, itemTier, itemQuality, hasStatFilter, keepByStat, keepByName) {
+    if (cfg.autoSellKeepEnabled === false) return false;
+    const keepQualities = cfg.autoSellKeepQualities || [];
+    const tierOk = !cfg.autoSellTier || itemTier === 0 || itemTier >= cfg.autoSellTier;
+    const qualityOk = !keepQualities.length || itemQuality === -1 || keepQualities.includes(itemQuality);
+    const keepByTierQualityOnly = (cfg.autoSellTier > 0 || keepQualities.length > 0) && !hasStatFilter && !keepByName;
+    return (keepByTierQualityOnly || keepByStat || keepByName) && tierOk && qualityOk;
+  }
+
   function applySaleSettings(event) {
     const panel = event.currentTarget;
     config.autoSellEnabled = panel.querySelector('#ro-sale-on').checked;
-    config.autoSellQualities = [...panel.querySelectorAll('[data-quality]:checked')].map(input => Number(input.dataset.quality));
+    config.autoSellKeepQualities = [...panel.querySelectorAll('[data-keep-quality]:checked')].map(input => Number(input.dataset.keepQuality));
     config.autoSellTier = Number(panel.querySelector('#ro-sale-tier').value);
     config.autoSellKeepStats = [...panel.querySelectorAll('[data-keep-stat]:checked')].map(i => i.dataset.keepStat);
     config.autoSellKeepEnabled = panel.querySelector('#ro-keep-enabled')?.checked !== false;
@@ -4514,6 +4531,10 @@
     if (e.target.id === 'ro-relogin-stuck') { config.autoReloginStuckMin = Number(e.target.value) || 0; saveConfig(); }
     if (e.target.id === 'ro-pick-timeout') {
       config.autoPickTimeoutMin = Number(e.target.value) || 0;
+      saveConfig();
+    }
+    if (e.target.id === 'ro-pick-discovery') {
+      config.autoPickDiscoveryPct = Number(e.target.value) || 0;
       saveConfig();
     }
   });
@@ -4618,8 +4639,10 @@
               const hasAnyKeepFilter = hasStatFilter || keepNames.length > 0;
               const keepByStat = config.autoSellKeepEnabled !== false && hasStatFilter && keepByNameStat && keepStats.every(st => new RegExp(st + '\\s*[+＋]').test(detailText));
               const keepByName = config.autoSellKeepEnabled !== false && keepNames.some(n => detailText.includes(n));
-              const keepByTierOnly = config.autoSellKeepEnabled !== false && config.autoSellTier > 0 && !hasAnyKeepFilter;
-              const tierM=detailText.match(/Tier\s*(\d+)/); const itemTier=tierM?Number(tierM[1]):0; const keepTierOk=!config.autoSellTier || itemTier===0 || itemTier>=config.autoSellTier; if (!((keepByTierOnly||keepByStat||keepByName)&&keepTierOk)) unprotectedIds.add(uid);
+              const tierM=detailText.match(/Tier\s*(\d+)/); const itemTier=tierM?Number(tierM[1]):0;
+              const qM=(row.className||'').match(/\bq([0-4])\b/); let itemQuality=qM?Number(qM[1]):-1;
+              if (itemQuality===-1) { const dq=detailText.match(/(普通|優良|稀有|史詩|傳說)[^\n]{0,20}Tier\s*\d+/)||detailText.match(/Tier\s*\d+[^\n]{0,20}(普通|優良|稀有|史詩|傳說)/); if (dq) itemQuality=sellNames.indexOf(dq[1]); }
+              if (!roKeepDecision(config, itemTier, itemQuality, hasAnyKeepFilter, keepByStat, keepByName)) unprotectedIds.add(uid);
             }
         }
         return unprotectedIds;
@@ -4679,7 +4702,7 @@
 
   function merchantTick() {
     if (sale.phase === 'done' || (!config.autoSellEnabled && sale.phase !== 'sent')) return false;
-    const allowed = config.autoSellQualities;
+    const allowed = [0, 1, 2, 3, 4]; // 品質已改為保留條件，販賣涵蓋全部品質
     const limit = 11; const keepTier = config.autoSellTier;
     const note = showSaleStatus;
     const stop = skipMerchantSale;
@@ -4687,10 +4710,6 @@
     const now = Date.now();
     const shop = document.getElementById('shop-close')?.closest('.shop-window');
     if (sale.phase === 'ready') {
-      if (!allowed.length || !limit) {
-        note(!allowed.length && !limit ? '請選擇出售品質與 T 級上限' : !allowed.length ? '請選擇出售品質' : '請選擇 T 級上限');
-        return false;
-      }
       if (visible(shop)) {
         note('等待目前的商店關閉後再自動販賣');
         return true;
@@ -4840,7 +4859,6 @@
   const RAID_DODGE_MARGIN = 35;
   const RAID_DIRS = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];
   let raidTelegraphs = [];
-  let raidDoneArrow = null; // 記物件本身：下一場同一道門會是新物件
   let raidLockedTargetId = null;
   let raidFloodBuffer = null;
   let raidProgress = null; // { game, kind, id, best, length, at, seen, tries, until, spot }：目前目標的趕路進度
@@ -4975,7 +4993,7 @@
     return -1;
   }
 
-  // 依序：致命機制的安全圈 → 走得到的王 → 剛開門的下一區 → 精英／中王／物件 → 守點圈
+  // 依序：致命機制的安全圈 → 下一區門口 → 王／精英／中王／物件 → 守點圈（門在王前面，每個門開之前先去門口等）
   function pickRaidGoal(raid, player, flood) {
     const reach = (kind, spot, extra) => {
       const cell = raidReachCell(flood, spot.x, spot.y);
@@ -4990,17 +5008,31 @@
       .filter(t => t.alive && t.e && !t.e.dead)
       .map(t => reach('target', t.e, { id: t.info.id, boss: t.info.kind === 'boss', enemy: t.e, label: t.info.name || '目標' }))
       .filter(Boolean);
-    const boss = targets.find(t => t.boss);
-    if (boss) return boss; // 走得到王就直接去，不必先到「下一區」位置
-
     const arrow = raid.arrow;
     if (arrow) {
-      const goal = arrow !== raidDoneArrow && reach('next', arrow, { label: '下一區' });
-      // 路程含傳送：站在傳送點前路程也很短，所以還要看實際距離才算抵達
-      const isNear = Math.hypot(arrow.x - player.x, arrow.y - player.y) <= RAID_ARROW_REACHED_PX;
-      if (goal && isNear && goal.length <= RAID_ARROW_REACHED_PX) raidDoneArrow = arrow;
-      else if (goal) return goal;
+      // 王出沒出都先走去下一區門口等（門排在王／精英／物件之前）：真的走到位置（48px 內）才算抵達，
+      // 抵達後站定等王／開門，不放掉目標被一般走位拉走；門未開走不到時，
+      // 去離門最近、走得到的格子等，不要在 160px 外就當抵達停住。
+      let goal = reach('next', arrow, { label: '下一區門口', r: RAID_ARROW_REACHED_PX * 2 });
+      if (!goal) {
+        let best = -1, bestDist = Infinity;
+        for (let c = 0; c < flood.prev.length; c++) {
+          if (flood.prev[c] < 0) continue;
+          const d = Math.hypot(raidCellCenter(c % flood.w) - arrow.x, raidCellCenter(Math.floor(c / flood.w)) - arrow.y);
+          if (d < bestDist) { bestDist = d; best = c; }
+        }
+        if (best >= 0) goal = {
+          kind: 'next', cell: best,
+          x: raidCellCenter(best % flood.w), y: raidCellCenter(Math.floor(best / flood.w)),
+          length: flood.cost[best], label: '下一區門口', r: RAID_ARROW_REACHED_PX * 2
+        };
+      }
+      if (goal) return goal;
     }
+
+
+    const boss = targets.find(t => t.boss);
+    if (boss) return boss; // 沒有下一區門口時才先打王
 
     const target = targets.find(t => t.id === raidLockedTargetId) || nearest(targets);
     raidLockedTargetId = target ? target.id : null;
@@ -5119,16 +5151,39 @@
 
   const isRaidMode = () => IS_HANS_SERVER && Boolean(config.autoRaidQuickJoin || config.targetChapter === RAID_CHAPTER);
 
-  // 快速加入用的難度今天還能不能打；沒開「從最難的打起」時，難度以玩家在遊戲裡選的為準
+  // 快速加入用的難度今天還能不能打：只調 Toby 能打的最難難度，不能打的不調。
+  // 依據全是遊戲資料：dmax=該副本已解鎖的最高難度、dused/dday=惡夢次數、
+  // hu/hday=地獄各難度次數、why=伺服器給的不能打原因。
   function canQuickJoinRaid(raid, difficulty) {
-    if (RAID_BUSY_REASONS.includes(raid.why)) return true;
-    if (difficulty <= 0) return Boolean(raid.ok);
+    if (difficulty <= 0) return Boolean(raid.ok) || RAID_BUSY_REASONS.includes(raid.why);
     if (['rdGuest', 'rdLevel'].includes(raid.why)) return false;
-    if ((raid.dmax | 0) < difficulty) return false;
-    if (raid.hused == null && !Array.isArray(raid.hu)) return true; // 伺服器沒給次數，交給它擋
+    if ((raid.dmax | 0) < difficulty) return false; // 沒解鎖到這個難度，調過去也沒用
     const isHell = difficulty >= 2;
     const used = !isHell ? raid.dused : Array.isArray(raid.hu) ? raid.hu[difficulty - 2] : raid.hused;
+    // 次數欄位沒給不等于不能打：dmax 已證明解鎖到這個難度，遊戲選單也顯示剩餘次數；
+    // 先前把缺欄位判死，地獄剩 1/1 卻被跳過只排惡夢。缺欄位交給伺服器擋。
+    if (used == null) return true;
     return (used | 0) < ((isHell ? raid.hday : raid.dday) || 1);
+  }
+
+  // 遊戲難度選單是地面真相：option 沒鎖、沒停用、文字顯示今天還有剩，就是能選。
+  // 對不到 option（value 格式不同）不擋，避免把能打的地獄誤判成不能選。
+  const RAID_DIFFICULTY_OPTION_NAMES = ['普通', '惡夢', '地獄', '地獄Ⅱ', '地獄Ⅲ', '地獄Ⅳ'];
+  function raidDifficultySelectable(difficulty) {
+    const select = document.getElementById('rg-q-diff');
+    if (!select) return true;
+    const name = RAID_DIFFICULTY_OPTION_NAMES[difficulty];
+    const option = [...select.options].find(o => Number(o.value) === difficulty)
+      || [...select.options].find(o => {
+        const text = (o.textContent || '').trim().replace(/^🔒\s*/, '');
+        return text === name || text.startsWith(name + '・') || text.startsWith(name + '·');
+      });
+    if (!option) return true;
+    const text = option.textContent || '';
+    // 只擋鎖定/停用；「今天剩」是目前選中副本的次數，不能拿來擋其他副本，
+    // 次數由每個副本自己的 dused/hu 判定。
+    if (option.disabled || text.includes('🔒') || text.includes('要先通關')) return false;
+    return true;
   }
 
   // ---- 自動選難度：從已解鎖的最高難度打起，次數用完再往下，直到普通也打滿 ----
@@ -5155,6 +5210,7 @@
       const skip = raidSkips.get(raidSkipKey(id, difficulty));
       return Boolean(skip && skip.until > Date.now());
     };
+    // 難度選單只反映「目前選到的副本」，不能拿來判斷其他副本；選到後再由 prepareRaidChoice 核對
     return (named.length ? named : all).map(([id, raid]) => ({ id, ok: canQuickJoinRaid(raid, difficulty) && !isSkipped(id) }));
   }
 
@@ -5221,7 +5277,7 @@
     raidJoinTries = { key: '', count: 0 };
   }
 
-  // 把遊戲的快速加入難度換成這次要排的；有換回傳 true
+  // 把遊戲的快速加入難度換成這次要排的（能打的最難）；有換回傳 true
   function setRaidDifficulty(state) {
     const difficulty = raidDifficultyToPlay(state);
     if (!config.raidClimbDifficulty || !(state.info && state.info.qd) || (state.qdiff | 0) === difficulty) return false;
@@ -5231,6 +5287,26 @@
     select.dispatchEvent(new window.Event('change', { bubbles: true }));
     raidAnyFilterDone = false;
     updateStatus(`⚔️ 副本團本：改排【${RAID_DIFFICULTY_NAMES[difficulty]}】...`);
+    return true;
+  }
+
+  // 配對前先選好「打得了最難難度的副本」和難度。
+  // 一定要在找「快速加入」按鈕之前做：目前難度今天打完時遊戲會把那顆按鈕鎖住，等按鈕亮才換就永遠換不了
+  function prepareRaidChoice(state, click) {
+    if (state.g || state.pool) return false;
+    const difficulty = raidDifficultyToPlay(state), choices = raidChoicesAt(state, difficulty);
+    const isSelectedOk = choices.some(c => c.id === state.sel && c.ok);
+    const next = isSelectedOk ? null : choices.find(c => c.ok);
+    const card = next && document.querySelector(`#rs-list [data-rid="${next.id}"]`);
+    if (card) return click(card, `⚔️ 副本團本：改選能打【${RAID_DIFFICULTY_NAMES[difficulty]}】的副本「${RAID_NAMES[next.id] || next.id}」...`);
+    if (setRaidDifficulty(state)) return true;
+    if (!isSelectedOk || !document.getElementById('rg-q-diff') || raidDifficultySelectable(difficulty)) return false;
+    // 資料說能打、遊戲選單卻鎖著：暫時忙碌就等，其他原因先跳過改選別的
+    if (RAID_BUSY_REASONS.includes(state.info.raids[state.sel].why)) {
+      updateStatus(`⚔️ 副本團本：遊戲暫時不能排【${RAID_DIFFICULTY_NAMES[difficulty]}】，等待中...`);
+    } else {
+      skipRaid(state.sel, difficulty, RAID_FAIL_SKIP_MS, false);
+    }
     return true;
   }
 
@@ -5361,14 +5437,25 @@
     return true;
   }
 
+  // 排副本先刷哪一關：有指定 raidFarmStage 用它，否則跟目標關卡
+  function stageToPlay() {
+    if (isRaidMode() && config.raidFarmStage && config.raidFarmStage !== 'auto') return config.raidFarmStage;
+    return config.targetStage;
+  }
+  // 排副本先刷哪個周目：raidFarmLap -2 跟目標周目，其餘照設定
+  function lapToPlay() {
+    if (isRaidMode() && typeof config.raidFarmLap === 'number' && config.raidFarmLap !== -2) return config.raidFarmLap;
+    return config.targetLap;
+  }
   // 這一場要選的章節；0 代表維持遊戲目前的分頁
   function stageChapterToPlay() {
     if (!isRaidMode()) return config.targetChapter || 0;
     const tabs = [...document.querySelectorAll('#ch-tabs button[data-chtab]')]
       .filter(b => Number(b.dataset.chtab) !== RAID_CHAPTER && !b.disabled && !b.textContent.includes('🔒'))
       .map(b => Number(b.dataset.chtab));
+    const farmStage = STAGES_CONFIG.find(s => s.id === config.raidFarmStage);
     const stage = STAGES_CONFIG.find(s => s.id === config.targetStage);
-    const wanted = [config.targetChapter, config.raidFallbackChapter, stage && stage.chapter]
+    const wanted = [farmStage && farmStage.chapter, config.raidFallbackChapter, config.targetChapter, stage && stage.chapter]
       .find(ch => ch > 0 && ch !== RAID_CHAPTER);
     if (tabs.includes(wanted)) return wanted;
     const active = document.querySelector('#ch-tabs button[data-chtab].primary');
@@ -5403,36 +5490,37 @@
     if (readyBtn) return clickThrottled(readyBtn, '⚔️ 副本團本：已加入團，點擊準備好了...');
     const cancelMatchBtn = visibleBtn(t => t.includes('取消配對'));
     if (cancelMatchBtn) { raidAnyFilterDone = false; updateStatus(config.raidFallbackChapter === RAID_FALLBACK_OFF ? '⚔️ 副本團本：配對中，等待適合的團...' : '⚔️ 副本團本：配對中，等一下沒配到就先去刷關卡...'); return true; }
-    // 目前選的副本打完了，但還有別的可以打：換成可以打的那一個
     const raidState = window.RO_RAIDUI && typeof window.RO_RAIDUI.state === 'function' ? window.RO_RAIDUI.state() : null;
-    const choices = raidState ? raidChoices(raidState) : [];
-    const nextRaid = choices.some(c => c.id === raidState.sel && c.ok) ? null : choices.find(c => c.ok);
-    const nextCard = nextRaid && !raidState.g && document.querySelector(`#rs-list [data-rid="${nextRaid.id}"]`);
-    if (nextCard && nextCard.getBoundingClientRect().width > 0) {
-      return clickThrottled(nextCard, '⚔️ 副本團本：這個副本已打完，換下一個...');
-    }
     const isQueuedNow = Boolean(raidState && (raidState.pool || raidState.g));
-    if (raidState && !isQueuedNow && setRaidDifficulty(raidState)) return true;
+    if (isQueuedNow) raidAnyFilterDone = false; // 這次配對結束後，下次重新確認
+    if (raidState && prepareRaidChoice(raidState, clickThrottled)) return true;
     const quickBtn = visibleBtn(t => t.includes('快速加入'));
-    if (quickBtn) {
+    if (!quickBtn) raidAnyFilterDone = false;
+    if (quickBtn && !isQueuedNow) {
       const want = (config.autoRaidName || '').trim();
-      if (want) {
+      // 副本和難度已由 prepareRaidChoice 選好；接著按「我能打的都可以」，沒排進去再按快速加入
+      if (want && !raidState) {
         const item = [...document.querySelectorAll('button, [class*=card], [class*=item], li')].find(el => {
           if (el.closest('#ro-helper-panel')) return false;
           const r = el.getBoundingClientRect();
           return r.width > 0 && r.height > 0 && (el.textContent || '').trim().startsWith(want) && !el.classList.contains('sel') && !el.classList.contains('active');
         });
         if (item) return clickThrottled(item, `⚔️ 副本團本：選取副本「${want}」...`);
-      }
-      if (!want && !raidAnyFilterDone) {
+      } else if (!want && !raidAnyFilterDone) {
         const anyBtn = visibleBtn(t => t.includes('我能打的都可以'));
-        if (anyBtn && !anyBtn.classList.contains('primary') && !anyBtn.classList.contains('active') && !anyBtn.classList.contains('sel') && anyBtn.getAttribute('aria-pressed') !== 'true') {
+        if (!anyBtn) {
+          updateStatus('⚔️ 副本團本：等待「我能打的都可以」按鈕，先不快速加入...');
+          return true;
+        }
+        const anyActive = anyBtn.classList.contains('primary') || anyBtn.classList.contains('active') ||
+          anyBtn.classList.contains('sel') || anyBtn.getAttribute('aria-pressed') === 'true';
+        if (!anyActive) {
           if (Date.now() - raidLastClickAt >= 2500) raidAnyFilterDone = true;
           return clickThrottled(anyBtn, '⚔️ 副本團本：選取「我能打的都可以」...');
         }
         raidAnyFilterDone = true;
       }
-      if (raidState && !isQueuedNow && Date.now() - raidLastClickAt >= 2500) countRaidJoinTry(raidState.sel, raidDifficultyToPlay(raidState));
+      if (raidState && Date.now() - raidLastClickAt >= 2500) countRaidJoinTry(raidState.sel, raidDifficultyToPlay(raidState));
       return clickThrottled(quickBtn, '⚔️ 副本團本：點擊快速加入配對...');
     }
     const managerBtn = visibleBtn(t => t.includes('前往遠征副本管理員'));
@@ -5611,7 +5699,8 @@
             });
           }
 
-          if (config.targetLap === -1) {
+          const lapWanted = lapToPlay();
+          if (lapWanted === -1) {
             // 模式 A：【自動挑戰最新已解鎖周目】(從後往前找最後一個未被鎖定 🔒 的周目按鈕)
             const unlockedTabs = allLapButtons.filter(b => !b.disabled && !b.textContent.includes('🔒') && !b.classList.contains('locked'));
             if (unlockedTabs.length > 0) {
@@ -5623,9 +5712,9 @@
                 return; // 等待下一幀渲染關卡
               }
             }
-          } else if (config.targetLap > 0) {
+          } else if (lapWanted > 0) {
             // 模式 B：【指定固定周目】(例如指定一周目或二周目；若被鎖定則降級使用最新可用周目)
-            let lapTab = lapTabsContainer.querySelector(`button[data-laptab="${config.targetLap}"]`);
+            let lapTab = lapTabsContainer.querySelector(`button[data-laptab="${lapWanted}"]`);
             if (lapTab && (lapTab.disabled || lapTab.textContent.includes('🔒') || lapTab.classList.contains('locked'))) {
               updateStatus(`⚠️ [台版] 目標周目尚未解鎖，降級切換至可用周目...`);
               const unlockedTabs = allLapButtons.filter(b => !b.disabled && !b.textContent.includes('🔒') && !b.classList.contains('locked'));
@@ -5637,13 +5726,14 @@
               return; // 等待下一幀切換渲染
             }
           }
-          // 模式 C：config.targetLap === 0 (維持遊戲當前已選周目，不主動點擊切換)
+          // 模式 C：lapWanted === 0 (維持遊戲當前已選周目，不主動點擊切換)
         }
       }
 
       // 檢查是否需要指定特定關卡 (非燈籠節且非 auto)
-      if (!isFestivalTarget && config.targetStage && config.targetStage !== 'auto') {
-        const targetCfg = STAGES_CONFIG.find(s => s.id === config.targetStage);
+      const stageIdToPlay = stageToPlay();
+      if (!isFestivalTarget && stageIdToPlay && stageIdToPlay !== 'auto') {
+        const targetCfg = STAGES_CONFIG.find(s => s.id === stageIdToPlay);
         // 副本備援章節與指定關卡不同章時，不套用指定關卡
         const isOtherChapter = isRaidMode() && targetCfg && targetCfg.chapter && ![0, targetCfg.chapter].includes(stageChapterToPlay());
         if (targetCfg && targetCfg.index >= 0 && !isOtherChapter) {
@@ -7857,6 +7947,60 @@
   // ==========================================
   let lastNativeSyncAt = 0;
 
+  // 選卡自動選條件：超過設定分鐘 OR 尋寶率總和 >= 設定 % (預設 300)
+  // 達成後本局啟用自動選卡，並勾遊戲原生「我很強，自動選」；不寫入永久設定，下一局重新判斷
+  let autoPickConditionArmed = false;
+  let autoPickRunStartedAt = 0;
+  let lastAutoPickCheckAt = 0;
+
+  function normalizeDiscoveryPct(v) {
+    if (typeof v !== 'number' || !isFinite(v) || v <= 0) return null;
+    return v <= 10 ? v * 100 : v; // 小數 (3 = 300%) 與百分點 (300 = 300%) 兩種口徑都歸一
+  }
+
+  function readDiscoveryPct() {
+    const game = activeBattleGameInstance || window.__roBattleGame || (typeof D !== 'undefined' ? D : null);
+    const candidates = [
+      game && game.stats && game.stats.discovery,
+      game && game.player && game.player.stats && game.player.stats.discovery,
+      game && game.discovery
+    ];
+    for (const v of candidates) {
+      const pct = normalizeDiscoveryPct(v);
+      if (pct !== null) return pct;
+    }
+    // HUD 文字備援：尋寶率 X%
+    try {
+      const m = (document.body ? document.body.innerText : '').match(/尋寶率[^0-9]{0,6}([0-9]+(?:\.[0-9]+)?)\s*%/);
+      if (m) return Number(m[1]);
+    } catch (e) {}
+    return null;
+  }
+
+  function checkAutoPickConditions() {
+    const inRun = currentGameState === 'IN_COMBAT' || currentGameState === 'CARD_PICKER' || currentGameState === 'PAUSED';
+    if (!inRun) { autoPickConditionArmed = false; autoPickRunStartedAt = 0; return; }
+    if (autoPickConditionArmed) return;
+    const now = performance.now();
+    if (!autoPickRunStartedAt) autoPickRunStartedAt = now;
+    if (now - lastAutoPickCheckAt < 1000) return;
+    lastAutoPickCheckAt = now;
+    const game = activeBattleGameInstance || window.__roBattleGame || (typeof D !== 'undefined' ? D : null);
+    const elapsedSec = (game && typeof game.elapsedTime === 'number' && game.elapsedTime > 0)
+      ? game.elapsedTime : (now - autoPickRunStartedAt) / 1000;
+    const timeoutMin = Number(config.autoPickTimeoutMin) || 0;
+    const timeoutHit = timeoutMin > 0 && elapsedSec >= timeoutMin * 60;
+    const discTarget = Number(config.autoPickDiscoveryPct);
+    const discPct = discTarget > 0 ? readDiscoveryPct() : null;
+    const discHit = discPct !== null && discPct >= discTarget;
+    if (!timeoutHit && !discHit) return;
+    autoPickConditionArmed = true;
+    const reason = discHit ? `尋寶率 ${Math.round(discPct)}% 已達 ${discTarget}%` : `已超過 ${timeoutMin} 分鐘`;
+    updateStatus(`🃏 ${reason}，變自動選卡（出現「我很強，自動選」就勾）`);
+    console.log(`[RO Controller] 🃏 自動選卡條件達成：${reason}`);
+    syncHansAutoPickOption();
+  }
+
   /**
    * 檢查台版 HANS 本局是否已啟用原生「我很強，自動選」
    * (一旦於本局啟用，遊戲會在 body 掛載 fp-auto、HUD 出現 #fp-chip，並鎖定 #fp-check-auto)
@@ -7882,7 +8026,7 @@
       return false;
     }
 
-    if (config.hansAutoPick && fpYes) {
+    if ((config.hansAutoPick || autoPickConditionArmed) && fpYes) {
       if (typeof fpYes.onclick === 'function') {
         fpYes.onclick({ stopPropagation: () => {} });
       } else {
@@ -7904,7 +8048,7 @@
     if (isHansAutoPickArmed()) return;
 
     // 僅在啟用自動選且處於戰鬥/選卡/暫停狀態時才主動觸發，避免大廳或結算時無效派發
-    if (!config.hansAutoPick) return;
+    if (!config.hansAutoPick && !autoPickConditionArmed) return;
     if (currentGameState !== 'IN_COMBAT' && currentGameState !== 'CARD_PICKER' && currentGameState !== 'PAUSED') return;
 
     // 若目前正處於 Lv 20 技能神祇挑選畫面，保留腳本/手動挑選空間，不觸發確認彈窗覆蓋畫面
@@ -8035,7 +8179,7 @@
 
   function handleCardPicker() {
     if (tryTriggerNativePickerAuto()) return;
-    if (!config.autoPickCard || isPickingCard) return;
+    if ((!config.autoPickCard && !autoPickConditionArmed) || isPickingCard) return;
     const picker = document.getElementById('picker');
     if (!picker || picker.classList.contains('hidden')) return;
 
@@ -9658,6 +9802,7 @@
 
     // ⚙️ 定期同步遊戲原生自動控制項 (國際版 / 台版 HANS)
     syncNativeGameOptions();
+    checkAutoPickConditions();
 
     // 📜 章節通關結尾「未完待續……」全域最高優先級攔截放行
     if (handleGlobalContinuanceDialog()) {
@@ -9692,7 +9837,6 @@
     // 副本擲骰只有 20 秒，戰鬥中與結算畫面都要處理
     handleRaidLootRolls();
     raidQueueInRunTick();
-    trackRaidDeparture();
 
     // 脫離大廳時清空大廳閒置計時，並進行副本局內生命週期追蹤 (確保進圖次數 100% 精準不重覆 +1，並精確偵測中途離開/ESC/斷線)
     if (state === 'IN_COMBAT' || state === 'CARD_PICKER' || state === 'PAUSED') {
@@ -11010,6 +11154,24 @@
                 <option value="10" ${config.targetLap === 10 ? 'selected' : ''}>🔄 ${isEn ? 'Lap 10' : '十周目'}</option>
               </select>
             </div>
+            <div style="margin-top: 14px; border-top: 1px dashed #c7d3e3; padding-top: 10px;">
+              <div class="ro-diff-section-title" style="margin-bottom: 6px;">
+                <span>⚔️ ${isEn ? 'While Queued for Raid, Farm' : '排副本時先刷關卡 (配到自動進副本)'}</span>
+              </div>
+              <select class="ro-diff-select-input" id="ro-modal-raid-farm-chapter">
+                ${[[0,'📖 自動回一般關卡'],[1,'📖 改打第一章'],[2,'📖 改打第二章'],[3,'📖 改打第三章'],[4,'📖 改打第四章'],[5,'📖 改打第五章'],[-1,'⏸️ 留在大廳等（不刷）']].map(([v,t])=>`<option value="${v}" ${(config.raidFallbackChapter||0)===v?'selected':''}>${t}</option>`).join('')}
+              </select>
+              <select class="ro-diff-select-input" id="ro-modal-raid-farm-stage" style="margin-top:6px;">
+                <option value="auto" ${!config.raidFarmStage || config.raidFarmStage==='auto' ? 'selected' : ''}>🗺️ 跟目標關卡／自動最新關卡</option>
+                ${STAGES_CONFIG.filter(s=>s.id!=='auto' && (!config.raidFallbackChapter || config.raidFallbackChapter<0 || s.chapter===config.raidFallbackChapter)).map(s=>`<option value="${s.id}" ${config.raidFarmStage===s.id?'selected':''}>🗺️ 第${s.chapter}章 ${s.name}</option>`).join('')}
+              </select>
+              <select class="ro-diff-select-input" id="ro-modal-raid-farm-lap" style="margin-top:6px;">
+                <option value="-2" ${config.raidFarmLap===-2 || config.raidFarmLap===undefined ? 'selected' : ''}>🔄 周目跟目標周目</option>
+                <option value="-1" ${config.raidFarmLap===-1 ? 'selected' : ''}>🚀 自動挑戰最新已解鎖周目</option>
+                <option value="0" ${config.raidFarmLap===0 ? 'selected' : ''}>🔄 維持當前 (不主動切換)</option>
+                ${[1,2,3,4,5,6,7,8,9,10].map(n=>`<option value="${n}" ${config.raidFarmLap===n?'selected':''}>🔄 ${n}周目</option>`).join('')}
+              </select>
+            </div>
             ` : ''}
           </div>
 
@@ -11243,6 +11405,7 @@
         <div class="ro-diff-footer">
           <label style="display:block">超過 <input type="number" id="ro-relogin-stuck" value="${config.autoReloginStuckMin||0}" min="0" style="width:60px"> 分鐘，若沒有動作就重新啟動運作（0=關閉）</label>
           <label style="display:block">超過 <input type="number" id="ro-pick-timeout" value="${config.autoPickTimeoutMin||0}" min="0" style="width:60px"> 分鐘以後，變自動選卡（選最高分）（0=關閉）</label>
+          <label style="display:block">或尋寶率總和到 <input type="number" id="ro-pick-discovery" value="${config.autoPickDiscoveryPct ?? 300}" min="0" style="width:60px"> % 以上，變自動選卡；出現「我很強，自動選」就勾（0=關閉）</label>
           <button class="ro-diff-btn-save" id="ro-diff-save-btn">💾 ${isEn ? 'Save & Close' : '儲存並關閉'}</button>
         </div>
       </div>
@@ -11366,6 +11529,28 @@
         saveConfig();
       };
     }
+
+    const raidFarmChSel = document.getElementById('ro-modal-raid-farm-chapter');
+    if (raidFarmChSel) raidFarmChSel.onchange = () => {
+      config.raidFallbackChapter = parseInt(raidFarmChSel.value, 10) || 0;
+      const panelSel = document.getElementById('ro-h-raid-fallback');
+      if (panelSel) panelSel.value = String(config.raidFallbackChapter);
+      // 章節變了，關卡清單跟著篩；已選關卡不在該章就回到自動
+      const stSel = document.getElementById('ro-modal-raid-farm-stage');
+      if (stSel) {
+        const keep = config.raidFarmStage || 'auto';
+        stSel.innerHTML = '<option value="auto">🗺️ 跟目標關卡／自動最新關卡</option>' +
+          STAGES_CONFIG.filter(s => s.id !== 'auto' && (!config.raidFallbackChapter || config.raidFallbackChapter < 0 || s.chapter === config.raidFallbackChapter))
+            .map(s => `<option value="${s.id}">🗺️ 第${s.chapter}章 ${s.name}</option>`).join('');
+        stSel.value = [...stSel.options].some(o => o.value === keep) ? keep : 'auto';
+        config.raidFarmStage = stSel.value;
+      }
+      saveConfig();
+    };
+    const raidFarmStageSel = document.getElementById('ro-modal-raid-farm-stage');
+    if (raidFarmStageSel) raidFarmStageSel.onchange = () => { config.raidFarmStage = raidFarmStageSel.value || 'auto'; saveConfig(); };
+    const raidFarmLapSel = document.getElementById('ro-modal-raid-farm-lap');
+    if (raidFarmLapSel) raidFarmLapSel.onchange = () => { config.raidFarmLap = parseInt(raidFarmLapSel.value, 10); if (isNaN(config.raidFarmLap)) config.raidFarmLap = -2; saveConfig(); };
 
     // 升級方式與開箱事件
     const cardInstant = document.getElementById('ro-diff-card-instant');
@@ -12823,16 +13008,15 @@
         ${IS_HANS_SERVER ? `
         <div id="ro-sale" style="padding:9px;background:#f2f6fa;border-radius:8px;color:#182945;font-size:13px;max-width:100%;overflow:hidden;word-break:break-word">
           <label><input type="checkbox" id="ro-sale-on" ${config.autoSellEnabled ? 'checked' : ''}> 自動賣裝備（啟動及每局回城）</label>
-          <div style="display:flex;flex-wrap:wrap;gap:6px;margin:7px 0">
-            ${sellNames.map((name,q) => `<label><input type="checkbox" data-quality="${q}" ${config.autoSellQualities.includes(q) ? 'checked' : ''}>${name}</label>`).join('')}
-          </div>
           <label><input type="checkbox" id="ro-keep-enabled" ${config.autoSellKeepEnabled !== false ? 'checked' : ''}> 保留裝備 等階
             <select id="ro-sale-tier" style="background:#132337;color:white;padding:4px">
               <option value="">全部等階</option>
-              ${Array.from({length:11}, (_,i) => '<option value="' + (i+1) + '"' + (config.autoSellTier === i+1 ? ' selected' : '') + '>T' + (i+1) + '</option>').join('')}
+              ${Array.from({length:11}, (_,i) => '<option value="' + (i+1) + '"' + (config.autoSellTier === i+1 ? ' selected' : '') + '>T' + (i+1) + '以上</option>').join('')}
             </select>
           </label>
-          
+          <div style="display:flex;flex-wrap:wrap;gap:6px;margin:7px 0">保留品質（未勾=不限）：
+            ${sellNames.map((name,q) => `<label><input type="checkbox" data-keep-quality="${q}" ${(config.autoSellKeepQualities||[]).includes(q) ? 'checked' : ''}>${name}</label>`).join('')}
+          </div>
           <div>先選職業，再選詞綴與裝備</div>
           <div>名稱數值 任一（可多選）：${['STR','AGI','VIT','INT','DEX','LUK'].map(st=>`<label><input type='checkbox' data-keep-name-stat='${st}' ${(config.autoSellKeepNameStats||[]).includes(st)?'checked':''}>${st}</label>`).join(' ')}</div>
           <div>隨機詞綴（複選）：${['STR','AGI','VIT','INT','DEX','LUK','暴擊率','急速','範圍','穿透率','HP','護甲','移動速度','閃避'].map(st=>`<label><input type="checkbox" data-keep-stat="${st}" ${(config.autoSellKeepStats||[]).includes(st)?'checked':''}>${st}</label>`).join(' ')}</div>

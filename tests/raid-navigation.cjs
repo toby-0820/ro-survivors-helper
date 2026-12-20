@@ -130,6 +130,7 @@ for (let round = 0; round < 2; round++) {
   run(game, 30);
   assert.ok(game.player.x > center(40), 'should enter the next zone');
   const elite = addTarget(game, 'elite', 'elite', 70, 35);
+  window.__RDF.arrow = null; // 進到下一區後遊戲會清掉門口記號
   run(game, 15);
   assert.ok(distance(game.player, elite) < 400, 'should leave the entrance and hunt the new target');
 }

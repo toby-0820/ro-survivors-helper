@@ -169,16 +169,52 @@ const pool = { rids: ['r1'] };
   const raids = { r1: { ...done, dmax: 1, dused: 0, dday: 1, hused: 0 }, r2: { ...done, dmax: 1, dused: 0, dday: 1, hused: 0 } };
   const u = setup({ windowOpen: true, config: climb, state: { info: { qd: true, raids } } });
   const shop = u.window.document.getElementById('raidshop');
-  shop.insertAdjacentHTML('beforeend', '<select id="rg-q-diff"><option value="0">0</option><option value="1">1</option></select><button id="rg-quick">⚡ 快速加入</button>');
+  shop.insertAdjacentHTML('beforeend', '<select id="rg-q-diff"><option value="0">0</option><option value="1">1</option></select><button id="any">⚡ 我能打的都可以</button><button id="rg-quick">⚡ 快速加入</button>');
   shop.querySelector('select').onchange = e => { u.state.qdiff = +e.target.value; };
   u.raidQuickJoinTick();
   assert.equal(u.state.qdiff, 1);
   assert.deepEqual(u.env.clicks, []);
-  for (let i = 0; i < 4; i++) { u.env.now += 3000; u.raidQuickJoinTick(); }
+  for (let i = 0; i < 5; i++) { u.env.now += 3000; u.raidQuickJoinTick(); }
   assert.equal(u.env.clicks.filter(c => c === 'rg-quick').length, 4);
   assert.deepEqual(u.raidChoices(u.state).map(c => c.ok), [false, true]);
   u.env.now += 3000; u.raidQuickJoinTick();
   assert.equal(u.env.clicks.at(-1), 'r2');
+}
+
+// 依遊戲真正的畫面：目前難度打完時「快速加入」是鎖住的，難度選單只反映選到的副本
+{
+  const raids = {
+    r1: { ...done, dmax: 1, dused: 0, dday: 1, hu: [0, 0, 0, 0], hday: 1 },
+    r2: { ...done, dmax: 3, dused: 0, dday: 1, hu: [0, 0, 0, 0], hday: 1 },
+  };
+  const game = (options = {}) => {
+    const t = setup({ windowOpen: true, config: { raidClimbDifficulty: true }, state: { info: { qd: true, raids } } });
+    const doc = t.window.document, shop = doc.getElementById('raidshop');
+    const bar = doc.createElement('div'), card = doc.createElement('div');
+    shop.append(bar, card);
+    const used = (m, d) => (d === 1 ? m.dused : m.hu[d - 2]);
+    const can = d => { const m = raids[t.state.sel]; return d === 0 ? m.ok : m.dmax >= d && used(m, d) < 1 && !(options.refuse || []).includes(d); };
+    const render = () => {
+      bar.innerHTML = '<button id="any">⚡ 我能打的都可以</button>';
+      card.innerHTML = `<select id="rg-q-diff">${[0, 1, 2, 3, 4, 5].map(d => `<option value="${d}"${can(d) ? '' : ' disabled'}${d === t.state.qdiff ? ' selected' : ''}>難度</option>`).join('')}</select><button id="rg-quick"${can(t.state.qdiff) ? '' : ' disabled'}>⚡ 快速加入</button>`;
+      card.querySelector('select').onchange = e => { t.state.qdiff = +e.target.value; render(); };
+    };
+    doc.querySelectorAll('#rs-list [data-rid]').forEach(b => { b.onclick = () => { t.state.sel = b.dataset.rid; render(); }; });
+    render();
+    return { ...t, tick: () => { t.env.now += 3000; t.raidQuickJoinTick(); } };
+  };
+
+  const t = game();
+  for (let i = 0; i < 4; i++) t.tick();
+  assert.equal(t.state.sel, 'r2', 'the raid with the hardest open difficulty');
+  assert.equal(t.state.qdiff, 3);
+  assert.deepEqual(t.env.clicks, ['r2', 'any', 'rg-quick']);
+
+  // 選單鎖著資料說能打的難度：往下一個難度，不可卡住
+  const u = game({ refuse: [3] });
+  for (let i = 0; i < 6; i++) u.tick();
+  assert.equal(u.state.qdiff, 2);
+  assert.ok(u.env.clicks.includes('rg-quick'));
 }
 
 // 排 10 分鐘沒人就換難度；沒有別的可打時繼續排
