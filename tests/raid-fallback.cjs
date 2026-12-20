@@ -29,9 +29,9 @@ function setup({ config = {}, state = {}, mt = '', windowOpen = false } = {}) {
   const shop = window.document.getElementById('raidshop');
   window.RO_RAIDNPC = { isOpen: () => !shop.classList.contains('hidden'), close: () => { env.closed++; shop.classList.add('hidden'); } };
   const cfg = { enabled: true, autoRaidQuickJoin: true, autoRaidName: '', targetChapter: 0, targetStage: 'auto', raidFallbackChapter: 0, raidClimbDifficulty: false, ...config };
-  const api = Function('window', 'document', 'Date', 'config', 'IS_HANS_SERVER', 'STAGES_CONFIG', 'showToast', 'updateStatus', 'SCRIPT_VERSION',
-    `let raidLastClickAt = 0, raidAnyFilterDone = false;\n${npcCode}\n${source.slice(start, end)}\nreturn { isCaptainPrompt, findNpcLabel, raidBlockReason, raidQuickJoinTick, stageChapterToPlay, canFarmWhileQueued, raidQueueInRunTick, raidDifficultyToPlay, rotateSlowRaidQueue, trackRaidDeparture, raidChoices };`
-  )(window, window.document, { now: () => env.now }, cfg, true, STAGES, t => env.toasts.push(t), () => {}, 'test');
+  const api = Function('window', 'document', 'Date', 'config', 'IS_HANS_SERVER', 'STAGES_CONFIG', 'showToast', 'updateStatus', 'SCRIPT_VERSION', 'detectGameState',
+    `let raidLastClickAt = 0, raidAnyFilterDone = false;\n${npcCode}\n${source.slice(start, end)}\nreturn { isCaptainPrompt, findNpcLabel, raidBlockReason, raidQuickJoinTick, stageChapterToPlay, canFarmWhileQueued, raidQueueInRunTick, raidDifficultyToPlay, rotateSlowRaidQueue, raidChoices };`
+  )(window, window.document, { now: () => env.now }, cfg, true, STAGES, t => env.toasts.push(t), () => {}, 'test', () => 'LOBBY');
   return { ...api, env, state: full, window };
 }
 
@@ -102,13 +102,15 @@ assert.equal(setup({ config: { autoRaidQuickJoin: false, targetChapter: 0 } }).s
 // 選「留在大廳等」就不切換
 assert.equal(setup({ mt: '維修', config: { raidFallbackChapter: -1 } }).raidBlockReason(), '');
 
-// 排隊 20 秒沒配到：收掉視窗但保留配對，放行去刷關卡
+// 排隊 2 分鐘沒配到：收掉視窗但保留配對，放行去刷關卡
 const pool = { rids: ['r1'] };
 {
   const t = setup({ windowOpen: true, state: { pool } });
   t.raidQuickJoinTick();
   assert.equal(t.env.closed, 0, 'wait in the lobby first');
-  t.env.now += 21000;
+  t.env.now += 60000; t.raidQuickJoinTick();
+  assert.equal(t.env.closed, 0);
+  t.env.now += 61000;
   assert.equal(t.raidQuickJoinTick(), true);
   assert.equal(t.env.closed, 1);
   assert.equal(t.raidQuickJoinTick(), false, 'stage flow takes over');
@@ -139,7 +141,7 @@ const pool = { rids: ['r1'] };
 // 伺服器在進關卡後取消配對：下次先等 3 分鐘
 {
   const t = setup({ state: { pool } });
-  t.canFarmWhileQueued(); t.env.now += 21000; t.raidQuickJoinTick();
+  t.canFarmWhileQueued(); t.env.now += 121000; t.raidQuickJoinTick();
   t.window.document.body.classList.remove('in-lobby');
   Object.assign(t.state, { pool: null, infoAt: t.env.now + 500 });
   t.env.now += 1000; t.raidQueueInRunTick();
@@ -178,11 +180,11 @@ const pool = { rids: ['r1'] };
   u.raidQuickJoinTick();
   assert.equal(u.state.qdiff, 1);
   assert.deepEqual(u.env.clicks, []);
-  for (let i = 0; i < 3; i++) { u.env.now += 3000; u.raidQuickJoinTick(); }
-  assert.equal(u.env.clicks.filter(c => c === 'rg-quick').length, 2);
-  assert.deepEqual(u.raidChoices(u.state).map(c => c.ok), [false, true]);
-  u.env.now += 3000; u.raidQuickJoinTick();
-  assert.equal(u.env.clicks.at(-1), 'r2');
+  for (let i = 0; i < 4; i++) { u.env.now += 3000; u.raidQuickJoinTick(); }
+  assert.equal(u.env.clicks.filter(c => c === 'rg-quick').length, 3);
+  assert.match(u.raidBlockReason(), /都排不進去/);
+  u.env.now += 10 * 60000; u.state.infoAt = u.env.now;
+  assert.equal(u.raidBlockReason(), '', 'tried again later');
 }
 
 // 依遊戲真正的畫面：目前難度打完時「快速加入」是鎖住的，難度選單只反映選到的副本
@@ -216,7 +218,7 @@ const pool = { rids: ['r1'] };
 
   // 選單鎖著資料說能打的難度：往下一個難度，不可卡住
   const u = game({ refuse: [3] });
-  for (let i = 0; i < 6; i++) u.tick();
+  for (let i = 0; i < 9; i++) u.tick();
   assert.equal(u.state.qdiff, 2);
   assert.ok(u.env.clicks.includes('rg-quick'));
 }
@@ -229,7 +231,7 @@ const pool = { rids: ['r1'] };
   shop.insertAdjacentHTML('beforeend', '<button id="any">⚡ 我能打的都可以</button><button id="rg-quick">⚡ 快速加入</button>');
   shop.querySelectorAll('[data-rid]').forEach(b => { b.onclick = () => { t.state.sel = b.dataset.rid; }; });
   for (let i = 0; i < 20; i++) { t.env.now += 3000; t.raidQuickJoinTick(); }
-  assert.match(t.raidBlockReason(), /用完/, 'every refused raid is skipped within a minute');
+  assert.match(t.raidBlockReason(), /都排不進去/, 'every refused difficulty is skipped within a minute');
   assert.equal(t.env.closed, 1);
   assert.equal(t.raidQuickJoinTick(), false, 'stages take over');
 }
@@ -262,7 +264,7 @@ for (const broken of [{}, { info: null }]) {
   t.window.document.body.insertAdjacentHTML('beforeend', '<div id="lobby-labels"><span class="lobby-name npc">遠征副本管理員</span><span class="lobby-name npc">遠征隊長</span></div>');
   assert.equal(t.isCaptainPrompt(manager), true, 'raids are wanted');
   t.state.pool = { rids: ['r1'], diff: 0 };
-  t.canFarmWhileQueued(); t.env.now += 21000;
+  t.canFarmWhileQueued(); t.env.now += 121000;
   assert.equal(t.raidQuickJoinTick(), true, 'closes the raid window');
   assert.equal(t.raidQuickJoinTick(), false);
   assert.equal(t.isCaptainPrompt(manager), false);
@@ -273,34 +275,53 @@ for (const broken of [{}, { info: null }]) {
   assert.equal(setup({ config: { autoRaidQuickJoin: false } }).isCaptainPrompt(manager), false, 'raid mode is off');
 }
 
-// 排 10 分鐘沒人就換難度；沒有別的可打時繼續排
+// 還有次數就先把每個難度都排過，全部沒人才去刷關；刷完一場回來換難度再排
 {
-  const raids = { r1: { ok: true, dmax: 1, dused: 0, dday: 1, hused: 0 } };
-  const t = setup({ config: { raidClimbDifficulty: true }, state: { info: { qd: true, raids }, pool: { rids: ['r1'], diff: 1 } } });
-  t.window.document.body.insertAdjacentHTML('beforeend', '<button id="rg-chip-x">取消</button>');
-  t.canFarmWhileQueued();
-  assert.equal(t.rotateSlowRaidQueue(), false);
-  t.env.now += 601000;
-  assert.equal(t.rotateSlowRaidQueue(), true);
-  assert.ok(t.env.clicks.includes('rg-chip-x'));
-  assert.equal(t.raidDifficultyToPlay(t.state), 0);
-  t.state.pool = { rids: ['r1'], diff: 0 };
-  t.canFarmWhileQueued(); t.env.now += 601000;
-  assert.equal(t.rotateSlowRaidQueue(), false, 'the other one is resting: keep the queue');
-  raids.r1.dused = 1; t.state.pool = { rids: ['r1'], diff: 0 };
-  t.canFarmWhileQueued(); t.env.now += 601000;
-  assert.equal(t.rotateSlowRaidQueue(), false, 'nothing else to play: keep the queue');
+  const raid = { ok: true, dmax: 2, dused: 0, dday: 1, hu: [0, 0, 0, 0], hday: 1 };
+  const t = setup({ windowOpen: true, config: { raidClimbDifficulty: true }, state: { info: { qd: true, raids: { r1: raid } } } });
+  const { state, env } = t, body = t.window.document.body;
+  body.insertAdjacentHTML('beforeend', '<button id="rg-chip-x">取消</button>');
+  t.window.document.getElementById('rg-chip-x').onclick = () => { state.pool = null; };
+  const join = () => { const d = t.raidDifficultyToPlay(state); t.canFarmWhileQueued(); state.pool = { rids: ['r1'], diff: d }; return d; };
+  const run = seconds => { for (let i = 0; i < seconds && state.pool; i++) { env.now += 1000; state.infoAt = env.now; t.raidQuickJoinTick(); } };
+
+  assert.equal(join(), 2);
+  run(110); assert.equal(env.closed, 0);
+  run(15); assert.equal(state.pool, null, 'nobody came: next difficulty');
+  assert.equal(join(), 1);
+  run(125); assert.equal(state.pool, null);
+  assert.equal(env.closed, 0, 'no stages while a difficulty is untried');
+  assert.equal(join(), 0);
+  run(125);
+  assert.ok(state.pool, 'keeps the queue');
+  assert.equal(env.closed, 1, 'all tried: farm stages');
+
+  body.classList.remove('in-lobby'); env.now += 300000; t.raidQueueInRunTick();
+  body.classList.add('in-lobby'); run(5);
+  assert.equal(state.pool, null, 'back from a stage: another difficulty');
+  assert.equal(join(), 2, 'the one queued longest ago');
+  run(15); assert.equal(t.canFarmWhileQueued(), false);
+  run(10); assert.equal(t.canFarmWhileQueued(), true);
+
+  // 打完一場解鎖新難度：從最難的重新開始
+  t.window.RO_RAID = { inRaid: () => true }; t.raidQuickJoinTick();
+  t.window.RO_RAID = { inRaid: () => false };
+  Object.assign(raid, { dmax: 3, hu: [1, 0, 0, 0] });
+  assert.equal(t.raidDifficultyToPlay(state), 3);
+  assert.equal(t.canFarmWhileQueued(), false);
 }
 
-// 倒數後沒進副本：跳過那個難度；成功進場則不跳過
-for (const entered of [false, true]) {
-  const raids = { r1: { ...done, dmax: 2, dused: 0, dday: 1, hused: 0, hday: 1 } };
-  const t = setup({ config: { raidClimbDifficulty: true }, state: { info: { qd: true, raids }, g: { rid: 'r1', diff: 2, state: 'count' } } });
-  t.window.RO_RAID = { inRaid: () => entered };
-  t.trackRaidDeparture();
-  t.state.g = null;
-  t.env.now += 16000; t.trackRaidDeparture();
-  assert.equal(t.raidDifficultyToPlay(t.state), entered ? 2 : 1);
+// 最難的排不進去（戰力不夠等）：改排下面還有次數的難度，不可跑去刷關
+{
+  const raids = { r1: { ok: true, dmax: 2, dused: 0, dday: 1, hu: [0, 0, 0, 0], hday: 1 } };
+  const t = setup({ windowOpen: true, config: { raidClimbDifficulty: true }, state: { info: { qd: true, raids } } });
+  const shop = t.window.document.getElementById('raidshop');
+  shop.insertAdjacentHTML('beforeend', '<select id="rg-q-diff"><option value="0">0</option><option value="1">1</option><option value="2">2</option></select><button id="any">⚡ 我能打的都可以</button><button id="rg-quick">⚡ 快速加入</button>');
+  shop.querySelector('select').onchange = e => { t.state.qdiff = +e.target.value; };
+  shop.querySelector('#rg-quick').onclick = () => { if (t.state.qdiff === 1) t.state.pool = { rids: ['r1'], diff: 1 }; };
+  for (let i = 0; i < 20; i++) { t.env.now += 3000; t.raidQuickJoinTick(); }
+  assert.equal(t.state.pool && t.state.pool.diff, 1);
+  assert.equal(t.env.closed, 0);
 }
 
 console.log('raid-fallback: PASS');
