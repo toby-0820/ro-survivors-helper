@@ -7,6 +7,10 @@ const start = source.indexOf('  // ==== 副本不能打時改打一般關卡 開
 const end = source.indexOf('  function handleEnterMap()', start);
 assert.ok(start > 0 && end > start);
 
+const npcStart = source.indexOf('  function isCaptainPrompt(text) {');
+const npcCode = source.slice(npcStart, source.indexOf('  /**', source.indexOf('  function findNpcLabel(', npcStart)));
+assert.ok(npcStart > 0 && npcCode.includes('findNpcLabel'));
+
 const STAGES = [{ id: 'auto', index: -1, chapter: 0 }, { id: 'sewer', index: 1, chapter: 1 }, { id: 'c2_nif', index: 4, chapter: 2 }];
 const done = { ok: false, done: true, why: 'rdDone' };
 const ready = { ok: true };
@@ -26,7 +30,7 @@ function setup({ config = {}, state = {}, mt = '', windowOpen = false } = {}) {
   window.RO_RAIDNPC = { isOpen: () => !shop.classList.contains('hidden'), close: () => { env.closed++; shop.classList.add('hidden'); } };
   const cfg = { enabled: true, autoRaidQuickJoin: true, autoRaidName: '', targetChapter: 0, targetStage: 'auto', raidFallbackChapter: 0, raidClimbDifficulty: false, ...config };
   const api = Function('window', 'document', 'Date', 'config', 'IS_HANS_SERVER', 'STAGES_CONFIG', 'showToast', 'updateStatus', 'SCRIPT_VERSION',
-    `let raidLastClickAt = 0, raidAnyFilterDone = false;\n${source.slice(start, end)}\nreturn { raidBlockReason, raidQuickJoinTick, stageChapterToPlay, canFarmWhileQueued, raidQueueInRunTick, raidDifficultyToPlay, rotateSlowRaidQueue, trackRaidDeparture, raidChoices };`
+    `let raidLastClickAt = 0, raidAnyFilterDone = false;\n${npcCode}\n${source.slice(start, end)}\nreturn { isCaptainPrompt, findNpcLabel, raidBlockReason, raidQuickJoinTick, stageChapterToPlay, canFarmWhileQueued, raidQueueInRunTick, raidDifficultyToPlay, rotateSlowRaidQueue, trackRaidDeparture, raidChoices };`
   )(window, window.document, { now: () => env.now }, cfg, true, STAGES, t => env.toasts.push(t), () => {}, 'test');
   return { ...api, env, state: full, window };
 }
@@ -249,6 +253,24 @@ for (const broken of [{}, { info: null }]) {
   const t = setup({ windowOpen: true, config: { raidFallbackChapter: -1 } });
   for (let i = 0; i < 400; i++) { t.env.now += 1000; t.raidQuickJoinTick(); }
   assert.equal(t.raidBlockReason(), '', 'the player chose to stay in the lobby');
+}
+
+// 排隊中要去刷關：站在遠征副本管理員旁邊也不可再跟他說話，要去找遠征隊長
+{
+  const manager = '找遠征副本管理員（副本招募、個人副本、勳章兌換）';
+  const t = setup({ windowOpen: true });
+  t.window.document.body.insertAdjacentHTML('beforeend', '<div id="lobby-labels"><span class="lobby-name npc">遠征副本管理員</span><span class="lobby-name npc">遠征隊長</span></div>');
+  assert.equal(t.isCaptainPrompt(manager), true, 'raids are wanted');
+  t.state.pool = { rids: ['r1'], diff: 0 };
+  t.canFarmWhileQueued(); t.env.now += 21000;
+  assert.equal(t.raidQuickJoinTick(), true, 'closes the raid window');
+  assert.equal(t.raidQuickJoinTick(), false);
+  assert.equal(t.isCaptainPrompt(manager), false);
+  assert.equal(t.isCaptainPrompt('和遠征隊長說話'), true);
+  assert.equal(t.findNpcLabel('captain').textContent, '遠征隊長');
+  t.state.pool = null; t.env.mt = '維修';
+  assert.equal(t.isCaptainPrompt(manager), false, 'raids are closed');
+  assert.equal(setup({ config: { autoRaidQuickJoin: false } }).isCaptainPrompt(manager), false, 'raid mode is off');
 }
 
 // 排 10 分鐘沒人就換難度；沒有別的可打時繼續排

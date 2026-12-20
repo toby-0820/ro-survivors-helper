@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RO Survivors 控制中心 (RO Controller)
 // @namespace    https://github.com/hijacker4163/ro-survivors-helper
-// @version      2.0.24.40
+// @version      2.0.24.41
 // @description  RO Survivors 控制中心：整合穩定組隊系統 (隊長自動邀請/隊員原地待命自動同意)、相容台版 HANS / Jerry 伺服器、全方位反作弊與反偵測金鐘罩、戰績持久化統計、智慧走位目標獵殺與多國語言支援
 // @author       Martian Rabbit
 // @homepage     https://github.com/hijacker4163/ro-survivors-helper
@@ -21,7 +21,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '2.0.24.40';
+  const SCRIPT_VERSION = '2.0.24.41';
 
   let activeBattleGameInstance = null;
   let lastBattleWon = null;
@@ -2832,10 +2832,17 @@
   function isCaptainPrompt(text) {
     if (!text) return false;
     const t = text.toLowerCase();
+    // 「遠征副本管理員」也有「遠征」兩字：要去刷關時不可當成遠征隊長，否則會一直重開副本視窗
+    if (isRaidManagerText(t)) return isHeadingToRaid();
     // 關鍵修復：加入 '船長'，支援台版官方互動對話「和船長說話」
     const match = t.includes('隊長') || t.includes('船長') || t.includes('captain') || t.includes('capitán') || t.includes('capitan') || t.includes('capitão') || t.includes('capitao') || t.includes('遠征') || t.includes('出征') || t.includes('expedition');
     const exclude = t.includes('圖書館') || t.includes('書庫') || t.includes('bibliotec') || t.includes('librar') || t.includes('主持人') || t.includes('使者') || t.includes('燈籠') || t.includes('anfitriona') || t.includes('festival') || t.includes('造型') || t.includes('stylist') || t.includes('鐵匠') || t.includes('herrero') || t.includes('smith') || t.includes('郵') || t.includes('correo') || t.includes('postman') || t.includes('司儀') || t.includes('坐騎') || t.includes('卡普拉') || t.includes('拍賣') || t.includes('轉生') || t.includes('回收');
     return match && !exclude;
+  }
+
+  function isRaidManagerText(text) {
+    const t = text.toLowerCase();
+    return t.includes('副本管理') || t.includes('raid manager');
   }
 
   function isFestivalPrompt(text) {
@@ -5470,6 +5477,9 @@
     return false;
   }
 
+  // 現在該去找副本（而不是一般關卡）
+  const isHeadingToRaid = () => isRaidMode() && !raidBlockReason() && !canFarmWhileQueued();
+
   // 收掉副本視窗與配對；畫面收乾淨後回傳 false，讓一般關卡流程接手
   function leaveRaidForStages(reason) {
     if (raidBlockShown !== reason) {
@@ -5698,7 +5708,7 @@
     // 2. 關卡清單視窗 (Stages Window)
     if (state === 'STAGES_WINDOW') {
       // 副本模式：遠征視窗由副本配對流程接管；只有副本不能打、或排隊中先刷關卡時才走一般關卡
-      if (isRaidMode() && !raidBlockReason() && !canFarmWhileQueued()) return;
+      if (isHeadingToRaid()) return;
       if (config.partyEnabled || config.autoReParty) {
         const partyStatus = checkPartyReadiness();
         if (partyStatus.inParty && partyStatus.isLeader && !partyStatus.ready) {
