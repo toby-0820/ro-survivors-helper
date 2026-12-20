@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RO Survivors 控制中心 (RO Controller)
 // @namespace    https://github.com/hijacker4163/ro-survivors-helper
-// @version      2.0.24.44
+// @version      2.0.24.45
 // @description  RO Survivors 控制中心：整合穩定組隊系統 (隊長自動邀請/隊員原地待命自動同意)、相容台版 HANS / Jerry 伺服器、全方位反作弊與反偵測金鐘罩、戰績持久化統計、智慧走位目標獵殺與多國語言支援
 // @author       Martian Rabbit
 // @homepage     https://github.com/hijacker4163/ro-survivors-helper
@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '2.0.24.44';
+  const SCRIPT_VERSION = '2.0.24.45';
 
   let activeBattleGameInstance = null;
   let lastBattleWon = null;
@@ -2010,6 +2010,7 @@
     autoSellEnabled: false,
     autoSellQualities: [],
     autoSellKeepQualities: [],
+    autoSellKeepDifficulties: [1, 2, 3, 4, 5], // 副本難度裝一律不賣：1 惡夢、2~5 地獄Ⅰ~Ⅳ
     autoSellKeepStats: [],
     autoSellKeepNames: '',
     autoSellKeepSlotFilters: ['武器','盾牌','頭部','護甲','披肩','鞋子','飾品'],
@@ -2147,6 +2148,8 @@
           ? [...new Set(merged.autoSellQualities.filter(q => Number.isInteger(q) && q >= 0 && q <= 4))] : [];
         merged.autoSellKeepQualities = Array.isArray(merged.autoSellKeepQualities)
           ? [...new Set(merged.autoSellKeepQualities.filter(q => Number.isInteger(q) && q >= 0 && q <= 4))] : [];
+        merged.autoSellKeepDifficulties = Array.isArray(merged.autoSellKeepDifficulties)
+          ? [...new Set(merged.autoSellKeepDifficulties.filter(d => Number.isInteger(d) && d >= 1 && d <= 5))] : [1, 2, 3, 4, 5];
         if (!Number.isInteger(merged.autoSellTier) || merged.autoSellTier < 1 || merged.autoSellTier > 11) merged.autoSellTier = 0;
 
         // 依使用者需求：每次重整網頁時，統計數據 (進圖、通關、失敗、中斷) 自動重置為 0，保持當前會話全新統計
@@ -4431,8 +4434,23 @@
     return (keepByTierQualityOnly || keepByStat || keepByName) && tierOk && qualityOk;
   }
 
+  // 副本難度裝：背包格子有難度標記（s-dg1 惡夢、s-dg2~5 地獄Ⅰ~Ⅳ），物品名稱也會寫「・惡夢」「・地獄Ⅱ」
+  const GEAR_DIFFICULTY_NAMES = ['', '惡夢', '地獄Ⅰ', '地獄Ⅱ', '地獄Ⅲ', '地獄Ⅳ'];
+  function gearDifficultyOfCell(cell) {
+    const mark = /(?:^|\s)s-dg([1-5])(?:\s|$)/.exec(cell.querySelector('.bgp [class*="s-dg"]')?.className || '');
+    return mark ? Number(mark[1]) : 0;
+  }
+  function gearDifficultyOfText(text) {
+    const mark = /・(惡夢|地獄([ⅠⅡⅢⅣ]?))/.exec(text || '');
+    if (!mark) return 0;
+    return mark[1] === '惡夢' ? 1 : 2 + Math.max(0, 'ⅠⅡⅢⅣ'.indexOf(mark[2] || 'Ⅰ'));
+  }
+  // 勾選的難度一律不賣，不受等階、品質、詞綴條件影響
+  const isKeptDifficulty = difficulty => difficulty > 0 && (config.autoSellKeepDifficulties || []).includes(difficulty);
+
   function applySaleSettings(event) {
     const panel = event.currentTarget;
+    config.autoSellKeepDifficulties = [...panel.querySelectorAll('[data-keep-difficulty]:checked')].map(input => Number(input.dataset.keepDifficulty));
     config.autoSellEnabled = panel.querySelector('#ro-sale-on').checked;
     config.autoSellKeepQualities = [...panel.querySelectorAll('[data-keep-quality]:checked')].map(input => Number(input.dataset.keepQuality));
     config.autoSellTier = Number(panel.querySelector('#ro-sale-tier').value);
@@ -4624,7 +4642,7 @@
         const unprotectedIds = new Set();
         for (const uid of tierIds) {
           const row = inventoryRow(uid);
-          if (!row) continue;
+          if (!row || isKeptDifficulty(gearDifficultyOfCell(row))) continue;
           // HANS uses the 'locked' CSS class for job-restricted gear. The lock button
           // shows whether the selected item actually has sale protection.
           const alreadySelected = row.classList.contains('sel');
@@ -4827,7 +4845,7 @@
       const marked = find();
       if (!marked?.classList.contains('picked')) return stop('無法確認選取');
       const detail = get('#shop-info')?.innerText || '';
-      if (!fresh ||
+      if (!fresh || isKeptDifficulty(gearDifficultyOfText(detail)) ||
           !detail.includes(sellNames[item.quality]) || /已插卡|已鑲嵌|已精煉|已升星/.test(detail)) {
         marked.click();
         if (find()?.classList.contains('picked')) return stop('無法取消標記');
@@ -13101,6 +13119,9 @@
           </label>
           <div style="display:flex;flex-wrap:wrap;gap:6px;margin:7px 0">保留品質（未勾=不限）：
             ${sellNames.map((name,q) => `<label><input type="checkbox" data-keep-quality="${q}" ${(config.autoSellKeepQualities||[]).includes(q) ? 'checked' : ''}>${name}</label>`).join('')}
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;margin:7px 0">副本難度裝（勾選的一律不賣）：
+            ${GEAR_DIFFICULTY_NAMES.slice(1).map((name,i) => `<label><input type="checkbox" data-keep-difficulty="${i+1}" ${(config.autoSellKeepDifficulties||[]).includes(i+1) ? 'checked' : ''}>${name}</label>`).join('')}
           </div>
           <div>先選職業，再選詞綴與裝備</div>
           <div>名稱數值 任一（可多選）：${['STR','AGI','VIT','INT','DEX','LUK'].map(st=>`<label><input type='checkbox' data-keep-name-stat='${st}' ${(config.autoSellKeepNameStats||[]).includes(st)?'checked':''}>${st}</label>`).join(' ')}</div>
