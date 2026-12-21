@@ -259,6 +259,36 @@ for (const stale of [false, true]) {
   assert.ok(distance(game.player, door) <= 64, 'must wait at the closed door');
 }
 
+// 10d. 組隊時：先到門口等，不先跑去清目標；等 40 秒門還沒開才回頭清
+{
+  const cells = /'300x360x6': (\[\[.*?\]\])/.exec(source);
+  const w = 300, h = 360, mask = new Uint8Array(w * h);
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) mask[y * w + x] = 1;
+  const [first] = JSON.parse(cells[1]);
+  const door = { x: center(first[0]), y: center(first[1]) };
+  const game = makeGame({ x: first[0] - 30, y: first[1] });
+  game.walk = new Walk(w, h, mask);
+  game.walk.setWarps([1, 2, 3, 4, 5, 6].map(i => ({ name: String(i), from: [i * 4, 4], to: [i * 4, 10] })));
+  Object.assign(window.__RDF, { doors: new Set(), n: 6 });
+  const elite = addTarget(game, 'elite', 'elite', first[0] - 30, first[1] + 40);
+  run(game, 40);
+  assert.ok(distance(game.player, door) <= 64, 'party: door first');
+  run(game, 130);
+  assert.ok(distance(game.player, elite) < 400, 'door still closed after 40 s: help clear');
+  window.__RDF.n = 1;
+}
+
+// 12. 走到王很近才交給繞王走位，不在 600px 外就慢慢繞
+{
+  const game = makeGame({ x: 41, y: 20 });
+  const boss = addTarget(game, 'boss', 'boss', 41 + 17, 20);
+  statuses.length = 0;
+  run(game, 0.3);
+  assert.match(statuses.at(-1), /前往 \[boss\]/, 'still walking to the boss at 550px');
+  run(game, 20);
+  assert.ok(distance(game.player, boss) < 320);
+}
+
 // 11. 一直沒有靠近目標時要脫困；正常前進、或剛換到更遠的目標時不可誤判
 {
   const game = makeGame({ x: 5, y: 5 });

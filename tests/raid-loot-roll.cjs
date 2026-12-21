@@ -5,6 +5,8 @@ const { JSDOM } = require('jsdom');
 const source = fs.readFileSync('ro-survivors-helper.user.js', 'utf8');
 const start = source.indexOf('  function handleRaidLootRolls()');
 const end = source.indexOf('  function handleInRunDropReveal()', start);
+const helper = name => { const i = source.indexOf(`  function ${name}(`); assert.ok(i > 0, name); return source.slice(i, source.indexOf('\n  }', i) + 4); };
+const helpers = ['raidRollChoiceFromButtons'].map(helper).join('\n');
 assert.ok(start > 0 && end > start);
 
 // 照遊戲擲骰框的結構：按鈕依序為需要、蕭貪、放棄；選過的列會加上 done
@@ -24,7 +26,7 @@ function setup({ autoLootRoll = true, rows }) {
     if (noNeed) buttons[0].disabled = true;
     document.getElementById('rd-roll').appendChild(row);
   });
-  const run = Function('document', 'config', 'IS_HANS_SERVER', 'updateStatus', `${source.slice(start, end)}\nreturn handleRaidLootRolls;`)(document, { autoLootRoll }, true, () => {});
+  const run = Function('document', 'config', 'IS_HANS_SERVER', 'updateStatus', 'scanRaidRollResults', 'addRaidRollRecord', `${helpers}\n${source.slice(start, end)}\nreturn handleRaidLootRolls;`)(document, { autoLootRoll }, true, () => {}, () => {}, () => {});
   return { run, picks };
 }
 

@@ -30,7 +30,7 @@ function setup({ config = {}, state = {}, mt = '', windowOpen = false } = {}) {
   window.RO_RAIDNPC = { isOpen: () => !shop.classList.contains('hidden'), close: () => { env.closed++; shop.classList.add('hidden'); } };
   const cfg = { enabled: true, autoRaidQuickJoin: true, autoRaidName: '', targetChapter: 0, targetStage: 'auto', raidFallbackChapter: 0, raidClimbDifficulty: false, ...config };
   const api = Function('window', 'document', 'Date', 'config', 'IS_HANS_SERVER', 'STAGES_CONFIG', 'showToast', 'updateStatus', 'SCRIPT_VERSION', 'detectGameState',
-    `let raidLastClickAt = 0, raidAnyFilterDone = false;\n${npcCode}\n${source.slice(start, end)}\nreturn { isCaptainPrompt, findNpcLabel, raidBlockReason, raidQuickJoinTick, stageChapterToPlay, canFarmWhileQueued, raidQueueInRunTick, raidDifficultyToPlay, rotateSlowRaidQueue, raidChoices };`
+    `let raidLastClickAt = 0, raidAnyFilterDone = false;\n${npcCode}\n${source.slice(start, end)}\nreturn { isCaptainPrompt, findNpcLabel, raidBlockReason, raidQuickJoinTick, stageChapterToPlay, canFarmWhileQueued, raidQueueInRunTick, raidDifficultyToPlay, raidChoices };`
   )(window, window.document, { now: () => env.now }, cfg, true, STAGES, t => env.toasts.push(t), () => {}, 'test', () => 'LOBBY');
   return { ...api, env, state: full, window };
 }
