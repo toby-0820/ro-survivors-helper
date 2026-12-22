@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RO Survivors 控制中心 (RO Controller)
 // @namespace    https://github.com/hijacker4163/ro-survivors-helper
-// @version      2.0.24.66
+// @version      2.0.24.67
 // @description  RO Survivors 控制中心：整合穩定組隊系統 (隊長自動邀請/隊員原地待命自動同意)、相容台版 HANS / Jerry 伺服器、全方位反作弊與反偵測金鐘罩、戰績持久化統計、智慧走位目標獵殺與多國語言支援
 // @author       Martian Rabbit
 // @homepage     https://github.com/hijacker4163/ro-survivors-helper
@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '2.0.24.66';
+  const SCRIPT_VERSION = '2.0.24.67';
 
   let activeBattleGameInstance = null;
   let lastBattleWon = null;
@@ -5916,6 +5916,7 @@
     }
     if (isRaidPowerBlocked(id, difficulty)) return { ok: false, reason: 'power' };
     if (isRaidDifficultyFailed(difficulty)) return { ok: false, reason: 'failed' };
+    if (isRaidFeeShort(difficulty)) return { ok: false, reason: 'fee' };
     if (!canQuickJoinRaid(raid, difficulty)) return { ok: false, reason: 'locked-or-exhausted' };
     // 選中副本時選單「今天剩 0」是該副本用完的地面真相，只擋這個副本
     if (state && state.sel === id && (state.qdiff | 0) === difficulty && raidMenuRemaining(difficulty) === 0)
@@ -5954,6 +5955,37 @@
   let raidJoinTries = { difficulty: -1, count: 0 };
 
   const isRaidDifficultyFailed = d => (raidFailedUntil.get(d) || 0) > Date.now();
+
+  // ---- 入場費不夠：遊戲跳「卡普拉點數不夠付入場費」→ 這個難度以上先不排，去刷關卡賺點數，10 分鐘後再回來排 ----
+  const RAID_FEE_WAIT_MS = 10 * 60000;
+  const RAID_FEE_TEXT = '卡普拉點數不夠付入場費';
+  let raidFeeShort = { from: 0, until: 0 };
+  const isRaidFeeShort = d => raidFeeShort.until > Date.now() && d >= raidFeeShort.from;
+  const isRaidFeeShortAll = () => raidFeeShort.until > Date.now() && raidFeeShort.from <= 0;
+
+  function noteRaidFeeShort() {
+    const state = raidUiState();
+    const group = state && (state.g || state.pool);
+    const difficulty = Math.max(0, (group && group.diff) | 0 || (state && state.qdiff) | 0);
+    raidFeeShort = { from: difficulty, until: Date.now() + RAID_FEE_WAIT_MS };
+    raidAnyFilterDone = false;
+    showToast(difficulty > 0
+      ? `⚔️ 入場費不夠：【${RAID_DIFFICULTY_NAMES[difficulty]}】以上先不排，改排便宜的難度；都不行就先刷關卡，10 分鐘後再試`
+      : '⚔️ 入場費不夠：先去刷關卡賺卡普拉點數，10 分鐘後再回來排副本', 6000);
+  }
+
+  // 遊戲所有副本錯誤都經過 window.RO_RAID.toast：包一層只看文字，照樣交給遊戲顯示
+  function watchRaidFeeToast() {
+    const raid = window.RO_RAID;
+    if (!raid || typeof raid.toast !== 'function' || raid.toast.__roFeeWatch) return;
+    const original = raid.toast;
+    const watched = function (text, ...rest) {
+      try { if (String(text || '').includes(RAID_FEE_TEXT)) noteRaidFeeShort(); } catch (e) {}
+      return original.call(this, text, ...rest);
+    };
+    watched.__roFeeWatch = true;
+    raid.toast = watched;
+  }
 
   // 記錄按了卻排不進去的次數，太多次就先跳過這個難度，去排下一個
   function countRaidJoinTry(difficulty) {
@@ -6091,6 +6123,7 @@
   function raidBlockReason() {
     if (config.raidFallbackChapter === RAID_FALLBACK_OFF) return '';
     if (Date.now() < raidPauseUntil) return '副本排了 3 分鐘都排不進去，15 分鐘後再試';
+    if (isRaidFeeShortAll()) return '卡普拉點數不夠付副本入場費，先刷關卡，10 分鐘後再試';
     const ui = window.RO_RAIDUI;
     const state = ui && typeof ui.state === 'function' ? ui.state() : null;
     if (!state) return '';
@@ -6111,6 +6144,7 @@
     if (state.closed) return '副本目前沒有開放';
     const choices = raidChoices(state);
     if (!choices.length || choices.some(c => c.ok)) return '';
+    if (raidFeeShort.until > Date.now()) return '卡普拉點數不夠付副本入場費，先刷關卡，10 分鐘後再試';
     const hasFailed = [...raidFailedUntil.keys()].some(isRaidDifficultyFailed);
     return hasFailed ? '剩下的副本難度都排不進去，10 分鐘內會再試' : '副本今天的次數已用完或條件不符';
   }
@@ -6284,6 +6318,7 @@
 
   // 刷關卡途中：確認配對還在、配到團就按準備、收起擋畫面的團視窗
   function raidQueueInRunTick() {
+    watchRaidFeeToast();
     if (raidLifecycleBlocked()) { raidFarmSince = 0; raidQueuedAt = 0; return; }
     if (!isRaidMode() || document.body.classList.contains('in-lobby')) return;
     const ui = window.RO_RAIDUI, state = raidUiState(), now = Date.now();
@@ -6390,6 +6425,7 @@
     if (!config.enabled || !isRaidMode()) return false;
     if (!document.body.classList.contains('in-lobby')) return false;
     if (isShopWindowOpen()) { updateStatus('🏪 商店視窗開著，等待關閉後再配對副本…'); return true; }
+    watchRaidFeeToast();
     if (raidLifecycleBlocked()) return true;
     watchRaidIdle();
     const blockReason = raidBlockReason();

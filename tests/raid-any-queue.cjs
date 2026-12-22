@@ -21,7 +21,7 @@ function setup({ state = {}, diffs = [0, 1, 2] } = {}) {
     <select id="rg-q-diff">${diffs.map(d => `<option value="${d}">${d}</option>`).join('')}</select>
     <button id="rg-quick" disabled>⚡ 快速加入</button></div></body>`);
   window.HTMLElement.prototype.getBoundingClientRect = function () { return { width: this.closest('.hidden') ? 0 : 10, height: this.closest('.hidden') ? 0 : 10 }; };
-  const env = { clicks: [], toasts: [], statuses: [] };
+  const env = { clicks: [], toasts: [], statuses: [], gameToasts: [] };
   const row = { ok: true, dmax: 2, hu: [0, 0, 0, 0, 0], hday: 1, dused: 0, dday: 1 };
   const full = { on: true, closed: false, infoAt: NOW, info: { qd: true, raids: { r1: { ...row }, r2: { ...row } } }, g: null, pool: null, sel: 'r1', qdiff: 2, meAid: 1, ...state };
   const select = window.document.getElementById('rg-q-diff');
@@ -29,10 +29,11 @@ function setup({ state = {}, diffs = [0, 1, 2] } = {}) {
   select.addEventListener('change', () => { full.qdiff = Number(select.value); });
   window.document.getElementById('any').addEventListener('click', () => { env.clicks.push('any'); if (env.serverAccepts) full.pool = { rids: ['r1', 'r2'], diff: full.qdiff }; });
   window.RO_RAIDUI = { state: () => full, mt: () => '', ask: () => {}, open: () => {} };
+  window.RO_RAID = { toast: m => env.gameToasts.push(m), inRaid: () => false };
   window.RO_RAIDNPC = { isOpen: () => true, close: () => {} };
   const cfg = { enabled: true, autoRaidQuickJoin: true, autoRaidName: '', targetChapter: 0, targetStage: 'auto', raidFallbackChapter: 0, raidClimbDifficulty: true };
   const api = Function('window', 'document', 'Date', 'config', 'IS_HANS_SERVER', 'STAGES_CONFIG', 'showToast', 'updateStatus', 'SCRIPT_VERSION', 'detectGameState', 'performance',
-    `${helpers}\nconst isShopWindowOpen = () => false, noteRaidRunStarted = () => {};\n${source.slice(start, end)}\nreturn { raidQuickJoinTick, raidSingleQueueName, raidDifficultyToPlay };`
+    `${helpers}\nconst isShopWindowOpen = () => false, noteRaidRunStarted = () => {};\n${source.slice(start, end)}\nreturn { raidQuickJoinTick, raidSingleQueueName, raidDifficultyToPlay, raidBlockReason };`
   )(window, window.document, { now: () => NOW }, cfg, true, [], t => env.toasts.push(t), t => env.statuses.push(t), 'test', () => 'LOBBY', { now: () => NOW });
   return { ...api, env, state: full, window };
 }
@@ -65,5 +66,19 @@ const tick = (t, ms = 1000) => { NOW += ms; return t.raidQuickJoinTick(); };
   for (let i = 0; i < 10; i++) tick(t);
   assert.equal(t.env.clicks.length, 4);
   assert.equal(t.state.pool.diff, 1);
+}
+// 4. 入場費不夠：這個難度以上先不排；連普通都付不起就去刷關卡，10 分鐘後再回來
+{
+  const t = setup();
+  tick(t);
+  t.window.RO_RAID.toast('卡普拉點數不夠付入場費。（入場費 500，你有 100）');
+  assert.equal(t.env.gameToasts.length, 1, 'the game still shows its message');
+  assert.equal(t.raidDifficultyToPlay(t.state), 1, 'skips the difficulty it cannot pay for');
+  t.state.qdiff = 0;
+  t.window.RO_RAID.toast('卡普拉點數不夠付入場費。');
+  assert.match(t.raidBlockReason(), /入場費/, 'nothing affordable: go farm stages');
+  NOW += 10 * 60000 + 1;
+  assert.equal(t.raidBlockReason(), '', 'back to the raid after 10 minutes');
+  assert.equal(t.raidDifficultyToPlay(t.state), 2);
 }
 console.log('raid-any-queue: PASS');
