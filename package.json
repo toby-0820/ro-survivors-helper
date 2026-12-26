@@ -1,0 +1,1 @@
+{"description":"Offline verification gate for ro-survivors-helper (roctl pilot)","devDependencies":{"jsdom":"^31.3.0"},"name":"ro-survivors-helper-tools","private":true,"scripts":{"status":"node tools/roctl.cjs status","test":"node tools/roctl.cjs verify","verify":"node tools/roctl.cjs verify"}}
