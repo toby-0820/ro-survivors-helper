@@ -310,4 +310,41 @@ for (const stale of [false, true]) {
   assert.ok(!statuses.some(s => /卡住/.test(s)), 'a farther goal is not being stuck');
 }
 
+
+// 13. 王房大招：王身邊 650px 的圓、腳下 300px 的英雄之躍、1500px 衝鋒線、擴散環、吐息。
+//     預警結束那一刻要站在範圍外（判定與遊戲相同：多 10px）
+{
+  const hit = (s, x, y) => {
+    const dx = x - s.x, dy = y - s.y, d = Math.hypot(dx, dy), T = 10;
+    if (s.kind === 'circle') return d < s.r + T;
+    if (s.kind === 'ring') return d < s.r + T && d > s.r0 - T;
+    if (s.kind === 'cone') { if (d > s.r + T) return false; if (d < T * 2) return true; let o = Math.atan2(dy, dx) - s.ang; o = Math.atan2(Math.sin(o), Math.cos(o)); return Math.abs(o) < s.half + T / d; }
+    const a = dx * Math.cos(s.ang) + dy * Math.sin(s.ang), c = -dx * Math.sin(s.ang) + dy * Math.cos(s.ang);
+    return a > -T && a < s.len + T && Math.abs(c) < s.w / 2 + T;
+  };
+  const openWalk = () => {
+    const w = 140, h = 100, mask = new Uint8Array(w * h);
+    for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) mask[y * w + x] = 1;
+    const walk = new Walk(w, h, mask); walk.setWarps([]); return walk;
+  };
+  const cases = [
+    ['尾掃 650', (b, p) => ({ kind: 'circle', x: b.x, y: b.y, r: 650 }), 2300],
+    ['英雄之躍 300', (b, p) => ({ kind: 'circle', x: p.x, y: p.y, r: 300 }), 1500],
+    ['衝鋒線 1500', (b, p) => ({ kind: 'line', x: b.x, y: b.y, ang: Math.atan2(p.y - b.y, p.x - b.x), len: 1500, w: 240 }), 1700],
+    ['擴散環', (b, p) => ({ kind: 'ring', x: b.x, y: b.y, r0: 350, r: 1100 }), 2300],
+    ['吐息', (b, p) => ({ kind: 'cone', x: b.x, y: b.y, r: 1100, ang: Math.atan2(p.y - b.y, p.x - b.x), half: 0.5 }), 1700],
+  ];
+  for (const [name, make, ms] of cases) {
+    const game = makeGame({ x: 70, y: 50 });
+    game.walk = openWalk();
+    const boss = addTarget(game, 'boss', 'boss', 70, 50);
+    game.player.x = boss.x + 240; game.player.y = boss.y;
+    run(game, 1); // 先進入繞王輸出
+    const shape = make(boss, game.player);
+    window.RO_WBTT(game, boss, shape, ms, () => {}, () => {});
+    run(game, (ms - 40) / 1000);
+    assert.equal(hit(shape, game.player.x, game.player.y), false, `${name}: still inside when it lands (${Math.round(game.player.x - boss.x)},${Math.round(game.player.y - boss.y)})`);
+  }
+}
+
 console.log('raid-navigation: PASS');

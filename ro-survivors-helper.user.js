@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RO Survivors 控制中心 (RO Controller)
 // @namespace    https://github.com/hijacker4163/ro-survivors-helper
-// @version      2.0.24.67
+// @version      2.0.24.68
 // @description  RO Survivors 控制中心：整合穩定組隊系統 (隊長自動邀請/隊員原地待命自動同意)、相容台版 HANS / Jerry 伺服器、全方位反作弊與反偵測金鐘罩、戰績持久化統計、智慧走位目標獵殺與多國語言支援
 // @author       Martian Rabbit
 // @homepage     https://github.com/hijacker4163/ro-survivors-helper
@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '2.0.24.67';
+  const SCRIPT_VERSION = '2.0.24.68';
 
   let activeBattleGameInstance = null;
   let lastBattleWon = null;
@@ -5386,6 +5386,10 @@
   let raidAvoidCells = new Set(); // 實際撞牆卡住的格子：地圖 mask 說可走但角色過不去（樹根等），重規劃時繞開
   let raidAvoidUntil = 0;
   let raidDoorWait = null; // { game, zone, since }：組隊時站在還沒開的門口等了多久
+  let raidEscape = null; // { game, x, y }：目前正在逃往的安全點（還安全就不換，避免來回抖）
+  const RAID_ESCAPE_ANGLES = 24;
+  const RAID_ESCAPE_STEP_PX = 60;
+  const RAID_ESCAPE_MAX_PX = 1320;    // 最大的預警（衝鋒線 1500、圓 650、環 1100）要跑這麼遠才出得去
 
   // 只有副本進行中才回傳資料；一般關卡與世界王一律為 null
   function getRaidContext(game) {
@@ -5403,6 +5407,8 @@
       if (shape && getRaidContext(game)) {
         const now = performance.now();
         raidTelegraphs = raidTelegraphs.filter(t => t.until > now).concat({ game, shape, until: now + ms });
+        // 預警一出現就馬上跑，不等下一拍主迴圈（最多差 320ms，英雄之躍這種只有 1.5 秒）
+        setTimeout(() => { try { raidDodgeNow(game); } catch (e) {} }, 0);
       }
       return draw.call(this, game, caster, shape, ms, ...rest);
     };
@@ -5817,6 +5823,50 @@
       if (score > bestScore) { best = to; bestScore = score; }
     }
     return best ? [best] : [];
+  }
+  // 站在預警裡：直接找「最近的安全點」一路跑過去。
+  // 舊做法每拍只挪 70～130px，大招（王身邊 650px 的圓、1500px 的衝鋒線、腳下 300px 的英雄之躍）跑不出去。
+  // 遊戲只在預警結束那一刻判定站的位置，中途穿過別的紅區不扣血，所以只看終點安全
+  function raidEscapePoint(walk, player, shapes, anchor) {
+    if (!shapes.length || !raidTelegraphPenalty(shapes, player.x, player.y)) return null;
+    const ok = to => (!walk.walkable || walk.walkable(to.x, to.y)) && raidLineClear(walk, player, to);
+    if (raidEscape && raidEscape.walk === walk && !raidTelegraphPenalty(shapes, raidEscape.x, raidEscape.y) &&
+        Math.hypot(raidEscape.x - player.x, raidEscape.y - player.y) > 8 && ok(raidEscape)) return raidEscape;
+    const safe = [];
+    let fallback = null, fallbackPenalty = Infinity;
+    for (let dist = RAID_ESCAPE_STEP_PX; dist <= RAID_ESCAPE_MAX_PX; dist += RAID_ESCAPE_STEP_PX) {
+      for (let i = 0; i < RAID_ESCAPE_ANGLES; i++) {
+        const a = i * Math.PI * 2 / RAID_ESCAPE_ANGLES;
+        const to = { x: player.x + Math.cos(a) * dist, y: player.y + Math.sin(a) * dist, dist };
+        const penalty = raidTelegraphPenalty(shapes, to.x, to.y);
+        if (!penalty) safe.push(to);
+        else if (penalty + dist < fallbackPenalty && ok(to)) { fallback = to; fallbackPenalty = penalty + dist; }
+      }
+    }
+    // 最近的優先；距離差不多時選靠近王／目標的，躲完馬上能繼續打
+    const cost = to => to.dist + (anchor ? Math.hypot(to.x - anchor.x, to.y - anchor.y) * 0.15 : 0);
+    safe.sort((p, q) => cost(p) - cost(q));
+    const pick = safe.find(ok) || fallback;
+    raidEscape = pick ? { walk, x: pick.x, y: pick.y } : null;
+    return raidEscape;
+  }
+
+  // 回傳 true＝這一拍在逃離預警，已經下好移動指令
+  function raidDodgeNow(game, anchor) {
+    const raid = getRaidContext(game);
+    const player = game && game.player;
+    if (!raid || !player || player.dead || game.state !== 'playing') return false;
+    if (raidSafeSpots(raid).length) return false; // 安全圈（即死）機制進行中：交給趕路衝進圈
+    const to = raidEscapePoint(game.walk, player, activeRaidTelegraphs(raid), anchor || raidDodgeAnchor(game));
+    if (!to) { raidEscape = null; return false; }
+    if (game.touchMove) game.touchMove = { x: 0, y: 0 };
+    setRaidMovePath(game, [{ x: to.x, y: to.y }]);
+    return true;
+  }
+
+  function raidDodgeAnchor(game) {
+    const boss = typeof findActiveBoss === 'function' ? findActiveBoss(game) : null;
+    return boss && typeof boss.x === 'number' ? { x: boss.x, y: boss.y } : null;
   }
   // ==== 副本導航結束 ====
 
@@ -10645,6 +10695,15 @@
       }
 
       return bestCand || { x: desiredX, y: desiredY };
+    }
+
+    // ==========================================
+    // 情境分支 0a：副本裡站在王的預警內 ➔ 直接跑到最近的安全點（安全圈機制除外，那個要衝進去）
+    // ==========================================
+    if (raid && !(raidGoal && raidGoal.kind === 'safe') &&
+        raidDodgeNow(game, activeBoss ? { x: activeBoss.x, y: activeBoss.y } : (raidGoal ? { x: raidGoal.x, y: raidGoal.y } : null))) {
+      updateStatus(`${mapLabel} ⚠️ 躲王的招：跑到安全處`);
+      return true;
     }
 
     // ==========================================
